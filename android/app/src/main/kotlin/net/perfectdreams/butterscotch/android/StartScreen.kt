@@ -76,6 +76,7 @@ import androidx.compose.ui.graphics.FilterQuality
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.colorResource
 import androidx.compose.ui.res.painterResource
@@ -458,6 +459,7 @@ private fun PatchItem() {
         },
         leadingContent = { Icon(Icons.Filled.Translate, contentDescription = null) },
         trailingContent = {
+            val context = LocalContext.current
             var menuOpen by remember { mutableStateOf(false) }
             Box {
                 IconButton(onClick = { menuOpen = true }) { Icon(Icons.Filled.MoreVert, contentDescription = "Yama seçenekleri") }
@@ -466,6 +468,10 @@ private fun PatchItem() {
                         text = { Text("Yeni sürüm denetle") },
                         enabled = check != GameManager.PatchCheck.CHECKING,
                         onClick = { menuOpen = false; GameManager.checkPatch() },
+                    )
+                    DropdownMenuItem(
+                        text = { Text("Yamanın sayfasını aç") },
+                        onClick = { menuOpen = false; UpdateChecker.openInBrowser(context, TurkishPatch.PAGE_URL) },
                     )
                     if (patch != null) DropdownMenuItem(text = { Text("Yamayı kaldır") }, onClick = { menuOpen = false; GameManager.removePatch() })
                 }

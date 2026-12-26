@@ -371,7 +371,7 @@ private fun BoxScope.MenuSidebar(
     gameSpeed: Float,
     onChangeGameSpeed: (Float) -> Unit,
 ) {
-    // Cheats, logs and the GML profiler are developer tools, hidden unless enabled in the start screen settings
+    // Cheats, game speed, logs and the GML profiler are developer tools, hidden unless enabled in the start screen settings
     val developerMode = Libraries.loadSettingsStore(LocalContext.current).settings.developerMode
     var isRoomWarpMenuOpen by remember { mutableStateOf(false) }
     var isSettingsOpen by remember { mutableStateOf(false) }
@@ -563,17 +563,17 @@ private fun BoxScope.MenuSidebar(
                     MenuItem(label = "Odaya Işınlan", onClick = {
                         isRoomWarpMenuOpen = true
                     })
+
+                    Text(
+                        text = "Oyun Hızı",
+                        color = MaterialTheme.colorScheme.primary,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 16.sp,
+                        modifier = Modifier.padding(top = 20.dp, bottom = 8.dp),
+                    )
+
+                    GameSpeedPicker(gameSpeed, onChangeGameSpeed)
                 }
-
-                Text(
-                    text = "Oyun Hızı",
-                    color = MaterialTheme.colorScheme.primary,
-                    fontWeight = FontWeight.Bold,
-                    fontSize = 16.sp,
-                    modifier = Modifier.padding(top = 20.dp, bottom = 8.dp),
-                )
-
-                GameSpeedPicker(gameSpeed, onChangeGameSpeed)
             }
         }
     }

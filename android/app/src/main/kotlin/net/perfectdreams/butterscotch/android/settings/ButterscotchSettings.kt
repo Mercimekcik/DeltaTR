@@ -20,7 +20,7 @@ data class ButterscotchSettings(
     val hideVirtualGamepadWhenUsingPhysicalKeyboard: Boolean = true,
     // Flipped by the DirectionalSwap gamepad button: joysticks render as d-pads and d-pads as joysticks
     val swapDirectionalControls: Boolean = false,
-    // Shows the in-game cheats, logs and GML profiler entries. Off for players, toggled from the start screen settings
+    // Shows the in-game cheats, game speed, logs and GML profiler entries. Off for players, toggled from the start screen settings
     val developerMode: Boolean = false,
     // How the on-screen gamepad is drawn, picked in the start screen settings
     val gamepadStyle: GamepadStyle = GamepadStyle.PIXEL_ART,

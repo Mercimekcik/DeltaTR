@@ -209,7 +209,7 @@ fun AppSettingsScreen(onBack: () -> Unit, onOpenPage: (String) -> Unit) {
             Card(Modifier.fillMaxWidth()) {
                 SwitchRow(
                     "Geliştirici Modu",
-                    "Oyun içi menüde hileleri, logları ve GML Profiler'ı gösterir.",
+                    "Oyun içi menüde hileleri, oyun hızını, logları ve GML Profiler'ı gösterir.",
                     checked = settingsStore.settings.developerMode,
                     onChange = { settingsStore.update { copy(developerMode = it) } },
                 )

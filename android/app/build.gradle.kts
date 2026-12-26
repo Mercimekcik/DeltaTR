@@ -15,7 +15,8 @@ val keystoreProperties = Properties().apply {
 }
 
 // Butterscotch runtime checkout (native code is built from its root CMakeLists.txt)
-// Versions are the build date: versionName "2026.10.16", versionCode 20261016 (always increasing, one release per day)
+// Versions are the build date: versionName "2026.10.16", versionCode 202610160. The last digit is for more releases on the
+// same day: -Pbutterscotch.versionName=2026.10.16.1 -Pbutterscotch.versionCode=202610161
 val buildDate: LocalDate = LocalDate.now()
 
 // Looked up in this order: -Pbutterscotch.dir=..., a Butterscotch folder next to this android folder (the layout of the
@@ -42,7 +43,7 @@ android {
         applicationId = "dev.mercimekcik.deltatr"
         minSdk = 24
         targetSdk = 36
-        versionCode = (findProperty("butterscotch.versionCode") as String?)?.toInt() ?: buildDate.format(DateTimeFormatter.ofPattern("yyyyMMdd")).toInt()
+        versionCode = (findProperty("butterscotch.versionCode") as String?)?.toInt() ?: (buildDate.format(DateTimeFormatter.ofPattern("yyyyMMdd")) + "0").toInt()
         versionName = (findProperty("butterscotch.versionName") as String?) ?: buildDate.format(DateTimeFormatter.ofPattern("yyyy.MM.dd"))
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
