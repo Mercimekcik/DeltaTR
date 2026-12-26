@@ -28,6 +28,7 @@ import net.perfectdreams.harmony.gl.shaders.ShaderManager
 import net.perfectdreams.harmony.gl.shaders.bind
 import java.io.File
 import java.util.concurrent.Executors
+import kotlin.math.roundToInt
 
 // The Butterscotch Android API is actually "global bound", but we use a class to help managing things here (and will be useful if we refactor down the road)
 class ButterscotchDroidRunner(
@@ -38,9 +39,10 @@ class ButterscotchDroidRunner(
     val savesPath: String,
     val logFile: File,
     val osType: Int,
+    /** See [ConsoleBorders.activeDir]. */
+    val consoleBorderDir: String?,
     val enablePhysicalControllers: Boolean,
     val enablePhysicalKeyboard: Boolean,
-    var enableWidescreenHack: Boolean,
     var postProcessing: GameEntry.PostProcessingSettings,
     val isPlus: Boolean
 ) {
@@ -73,11 +75,18 @@ class ButterscotchDroidRunner(
     private var fboHeight: Int = 0
     private var renderW: Int = 1
     private var renderH: Int = 1
+    // Size on the screen. Same as the render size, except for games with a console border
+    private var screenW: Int = 1
+    private var screenH: Int = 1
     private var renderX: Int = 0
     private var renderY: Int = 0
+    // Rows of the screen the picture is cut to, null for all of them. Only with a console border
+    private var visibleRows: IntRange? = null
     val shaderManager = ShaderManager()
     lateinit var crtShader: CrtShader
     lateinit var blitShader: BlitShader
+    lateinit var invertShader: BlitShader
+    lateinit var flipShader: BlitShader
     private var stdioCallback: ((String) -> (Unit))? = null
 
     init {
@@ -115,6 +124,9 @@ class ButterscotchDroidRunner(
 
                     prepare()
 
+                    val metrics = android.content.res.Resources.getSystem().displayMetrics
+                    ButterscotchNative.setDisplaySize(metrics.widthPixels, metrics.heightPixels)
+                    ButterscotchNative.setConsoleBorders(consoleBorderDir)
                     ButterscotchNative.startRunner(dataWinPath, savesPath, osType, this@ButterscotchDroidRunner.fboId)
                     val dataWinHandle = ButterscotchNative.getRunningDataWinHandle()
                     val dataWinName = ButterscotchNative.dataWinName(dataWinHandle)
@@ -146,12 +158,6 @@ class ButterscotchDroidRunner(
 
                     ButterscotchNative.resumeAudio()
 
-                    if (this@ButterscotchDroidRunner.enableWidescreenHack && this@ButterscotchDroidRunner.surfaceSize.width != 0 && this@ButterscotchDroidRunner.surfaceSize.height != 0) {
-                        ButterscotchNative.setWidescreenHackAspectRatio(this@ButterscotchDroidRunner.surfaceSize.width / this@ButterscotchDroidRunner.surfaceSize.height.toFloat())
-                    } else {
-                        ButterscotchNative.setWidescreenHackAspectRatio(0.0f)
-                    }
-
                     val frameStartNs = System.nanoTime()
                     val deltaTimeSeconds = ((frameStartNs - lastFrameStartNs) / 1_000_000_000.0).toFloat()
                     lastFrameStartNs = frameStartNs
@@ -181,16 +187,27 @@ class ButterscotchDroidRunner(
                                 // Clear the whole surface to black, then draw the game into its letterbox rect so post-processing only touches the game pixels
                                 GLES20.glClearColor(0.0f, 0.0f, 0.0f, 1.0f)
                                 GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
-                                GLES20.glViewport(renderX, renderY, renderW, renderH)
+                                GLES20.glViewport(renderX, renderY, screenW, screenH)
+
+                                visibleRows?.let {
+                                    GLES20.glEnable(GLES20.GL_SCISSOR_TEST)
+                                    GLES20.glScissor(0, it.first, egl.width, it.last - it.first + 1)
+                                }
 
                                 GLES30.glBindVertexArray(0)
                                 when (postProcessing.shader) {
                                     GameEntry.PostProcessingShader.OFF -> blitShader.bind {
                                         uTexture.set(GLES20.GL_TEXTURE0, this@ButterscotchDroidRunner.blitTextureId)
                                     }
+                                    GameEntry.PostProcessingShader.INVERT -> invertShader.bind {
+                                        uTexture.set(GLES20.GL_TEXTURE0, this@ButterscotchDroidRunner.blitTextureId)
+                                    }
+                                    GameEntry.PostProcessingShader.FLIP -> flipShader.bind {
+                                        uTexture.set(GLES20.GL_TEXTURE0, this@ButterscotchDroidRunner.blitTextureId)
+                                    }
                                     GameEntry.PostProcessingShader.CRT -> crtShader.bind {
                                         uTexture.set(GLES20.GL_TEXTURE0, this@ButterscotchDroidRunner.blitTextureId)
-                                        uResolution.set(renderW.toFloat(), renderH.toFloat())
+                                        uResolution.set(screenW.toFloat(), screenH.toFloat())
                                         val crt = postProcessing.crt
                                         uCurvature.set(crt.curvature.toFloat())
                                         uAberration.set(crt.aberration.toFloat())
@@ -203,7 +220,7 @@ class ButterscotchDroidRunner(
                                 GLES30.glDrawArrays(GLES30.GL_TRIANGLES, 0, 3)
 
                                 if (blendWasEnabled) GLES20.glEnable(GLES20.GL_BLEND)
-                                if (scissorWasEnabled) GLES20.glEnable(GLES20.GL_SCISSOR_TEST)
+                                if (scissorWasEnabled) GLES20.glEnable(GLES20.GL_SCISSOR_TEST) else GLES20.glDisable(GLES20.GL_SCISSOR_TEST)
 
                                 egl.swapBuffers()
                             }
@@ -360,9 +377,11 @@ class ButterscotchDroidRunner(
                 is InputEvent.GamepadDisconnected -> ButterscotchNative.gamepadDisconnected(event.device)
                 is InputEvent.MousePosition -> {
                     // event.x/y are fractions of the full surface; remap them into the game's letterbox rect
-                    val gameX = if (renderW > 0) (event.x * egl.width - renderX) / renderW else event.x
-                    val gameY = if (renderH > 0) (event.y * egl.height - renderY) / renderH else event.y
-                    ButterscotchNative.setNormalizedCursorPosition(gameX, gameY)
+                    val gameX = if (screenW > 0) (event.x * egl.width - renderX) / screenW else event.x
+                    val gameY = if (screenH > 0) (event.y * egl.height - renderY) / screenH else event.y
+                    // The cursor has to hit what the player sees
+                    if (postProcessing.shader == GameEntry.PostProcessingShader.FLIP) ButterscotchNative.setNormalizedCursorPosition(1 - gameX, 1 - gameY)
+                    else ButterscotchNative.setNormalizedCursorPosition(gameX, gameY)
                 }
                 is InputEvent.MouseButton -> ButterscotchNative.setMouseButtonState(event.button.id, event.isDown)
             }
@@ -400,6 +419,12 @@ class ButterscotchDroidRunner(
         // The plain passthrough blit, used when post-processing is set to Off
         val blitFragmentShader = assets.open("shaders/blit.fsh").readBytes().toString(Charsets.UTF_8)
         blitShader = shaderManager.loadShader(crtVertexShader, blitFragmentShader) { BlitShader(it) }
+
+        val invertFragmentShader = assets.open("shaders/invert.fsh").readBytes().toString(Charsets.UTF_8)
+        invertShader = shaderManager.loadShader(crtVertexShader, invertFragmentShader) { BlitShader(it) }
+
+        val flipFragmentShader = assets.open("shaders/flip.fsh").readBytes().toString(Charsets.UTF_8)
+        flipShader = shaderManager.loadShader(crtVertexShader, flipFragmentShader) { BlitShader(it) }
     }
 
     // Pick the game's render size and on-screen letterbox rect. The host framebuffer is sized to the render size and the runner fills it edge to edge, so the letterboxing happens later in our own present blit instead of inside the runner.
@@ -407,11 +432,14 @@ class ButterscotchDroidRunner(
         val surfaceW = egl.width
         val surfaceH = egl.height
         val gameSize = ButterscotchNative.currentGameSize
+        visibleRows = null
 
-        // Widescreen hack and free camera want the full surface; before the game reports its size we have no aspect to fit, so also fall back to the full surface
-        if (enableWidescreenHack || gameSize == null || 0 >= gameSize.width || 0 >= gameSize.height) {
+        // Before the game reports its size we have no aspect to fit, so fall back to the full surface
+        if (gameSize == null || 0 >= gameSize.width || 0 >= gameSize.height) {
             renderW = surfaceW
             renderH = surfaceH
+            screenW = surfaceW
+            screenH = surfaceH
             renderX = 0
             renderY = 0
             return
@@ -420,14 +448,27 @@ class ButterscotchDroidRunner(
         val gameW = gameSize.width
         val gameH = gameSize.height
         if (surfaceW > gameW * surfaceH / gameH) {
-            renderW = (gameW * surfaceH / gameH).coerceAtLeast(1)
-            renderH = surfaceH
+            screenW = (gameW * surfaceH / gameH).coerceAtLeast(1)
+            screenH = surfaceH
         } else {
-            renderW = surfaceW
-            renderH = (gameH * surfaceW / gameW).coerceAtLeast(1)
+            screenW = surfaceW
+            screenH = (gameH * surfaceW / gameW).coerceAtLeast(1)
         }
-        renderX = (surfaceW - renderW) / 2
-        renderY = (surfaceH - renderH) / 2
+        // The border code of the game only works in a window of exactly this size
+        val fixedSize = ButterscotchNative.hasConsoleBorder()
+        if (fixedSize && Libraries.settingsStore?.settings?.consoleBordersSidesOnly == true) {
+            // As big as possible with the whole picture of the game on the screen, whatever happens to the border
+            val scale = minOf(surfaceW.toFloat() / ConsoleBorders.PICTURE_WIDTH, surfaceH.toFloat() / ConsoleBorders.PICTURE_HEIGHT)
+            screenW = (gameW * scale).roundToInt().coerceAtLeast(1)
+            screenH = (gameH * scale).roundToInt().coerceAtLeast(1)
+            val rows = (ConsoleBorders.PICTURE_HEIGHT * scale).roundToInt().coerceIn(1, surfaceH)
+            val firstRow = (surfaceH - rows) / 2
+            visibleRows = firstRow until firstRow + rows
+        }
+        renderW = if (fixedSize) gameW else screenW
+        renderH = if (fixedSize) gameH else screenH
+        renderX = (surfaceW - screenW) / 2
+        renderY = (surfaceH - screenH) / 2
     }
 
     // Reallocate the host framebuffer color texture when the render size changes, otherwise the runner blits into a stale sized texture after a rotation or a game size change

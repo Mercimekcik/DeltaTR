@@ -17,7 +17,5 @@ keystore.properties
 *.iml
 .DS_Store
 
-# Games are not part of the source code, they only ship inside the release APKs
-app/src/main/assets/game*/
-# Start screen logo and description of each game (game specific, like the games themselves)
+# Start screen logo and color of the game (game specific)
 app/src/main/assets/launcher/

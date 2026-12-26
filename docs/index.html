@@ -3,10 +3,10 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Çorba Kasesi</title>
-<meta name="description" content="Çorba Kasesi Android uygulamasının son sürümünü indir.">
+<title>DeltaTR</title>
+<meta name="description" content="Deltarune'u Android telefonda Türkçe oyna. DeltaTR'nin son sürümünü indir, adım adım kur.">
 <meta name="theme-color" content="#0E0E10">
-<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='24 34 60 50'%3E%3Cpath fill='%23C8553D' d='M27,52C27,68 39,78 54,78C69,78 81,68 81,52Z'/%3E%3Cellipse cx='54' cy='52' rx='27' ry='7.5' fill='%23E07A5F'/%3E%3Cellipse cx='54' cy='52.3' rx='23.5' ry='5.6' fill='%23F7ECDD'/%3E%3C/svg%3E">
+<link rel="icon" type="image/svg+xml" href="logo.svg">
 <style>
   :root {
     --bg: #0E0E10;
@@ -17,7 +17,6 @@
     --outline: #2C2C31;
     --button: #E6E6E9;
     --on-button: #121214;
-    --bowl: #E07A5F;
   }
   * { box-sizing: border-box; }
   html, body { margin: 0; }
@@ -33,17 +32,31 @@
   }
   main {
     width: 100%;
-    max-width: 520px;
-    padding: 56px 16px 32px;
+    max-width: 640px;
+    padding: 40px 16px 32px;
     display: flex;
     flex-direction: column;
     align-items: center;
     text-align: center;
     flex: 1;
   }
-  .logo { width: 132px; height: 110px; }
+  .logo { width: 120px; height: 120px; }
   h1 { font-size: 2rem; margin: 12px 0 4px; letter-spacing: -0.01em; }
-  .tagline { color: var(--muted); margin: 0 0 32px; }
+  .tagline { color: var(--muted); margin: 0 0 16px; }
+  .source {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    margin-bottom: 32px;
+    padding: 10px 18px;
+    border: 1px solid var(--outline);
+    border-radius: 999px;
+    color: var(--text);
+    font-size: .95rem;
+    text-decoration: none;
+  }
+  .source:hover { background: var(--surface-2); }
+  .source svg { width: 18px; height: 18px; }
   .download {
     display: inline-flex;
     align-items: center;
@@ -73,37 +86,41 @@
     border-radius: 16px;
     text-align: left;
   }
-  .card h2 { font-size: 1rem; margin: 0 0 12px; }
+  .card h2 { font-size: 1.15rem; margin: 0 0 12px; }
+  .card p { margin: 0 0 12px; }
+  .card p:last-child { margin-bottom: 0; }
+  .card a { color: var(--text); }
+  .card ul { margin: 0 0 12px; padding-left: 20px; }
+  .warning { border-color: #E8112D; }
+  .credits { margin: 0; }
+  .credits dt { font-weight: 600; }
+  .credits dt:not(:first-child) { margin-top: 14px; }
+  .credits dd { margin: 2px 0 0; color: var(--muted); }
   .card ol { margin: 0; padding-left: 20px; }
   .card li + li { margin-top: 8px; }
   .notes { white-space: pre-wrap; color: var(--muted); font-size: .95rem; margin: 0; overflow-wrap: anywhere; }
-  .hint { color: var(--muted); font-size: .9rem; margin: 12px 0 0; }
+  .card .hint { color: var(--muted); font-size: .9rem; margin: 12px 0 0; }
   footer { color: var(--muted); font-size: .85rem; padding: 24px 16px 32px; text-align: center; }
-  footer a { color: var(--text); }
+  code { background: var(--surface-2); border-radius: 4px; padding: 1px 5px; font-size: .9em; overflow-wrap: anywhere; }
   [hidden] { display: none !important; }
 </style>
 </head>
 <body>
 <main>
-  <!-- Same empty soup bowl as the app icon -->
-  <svg class="logo" viewBox="22 30 64 58" aria-hidden="true">
-    <g transform="translate(0 -9) translate(54 54) scale(1.1) translate(-54 -54)">
-      <ellipse cx="54" cy="82" rx="22" ry="3" fill="#000" fill-opacity=".35"/>
-      <path fill="#9E3B28" d="M44,74L64,74L62,81.5Q54,83 46,81.5Z"/>
-      <path fill="#C8553D" d="M27,52C27,68 39,78 54,78C69,78 81,68 81,52Z"/>
-      <path fill="none" stroke="#F2C14E" stroke-width="2.2" stroke-linecap="round" d="M30.5,61C35,67.5 44,71 54,71C64,71 73,67.5 77.5,61"/>
-      <path fill="none" stroke="#fff" stroke-opacity=".35" stroke-width="2.5" stroke-linecap="round" d="M33,56C33.5,59.5 35,62.5 37,64.5"/>
-      <ellipse cx="54" cy="52" rx="27" ry="7.5" fill="#E07A5F"/>
-      <ellipse cx="54" cy="52.3" rx="23.5" ry="5.6" fill="#F7ECDD"/>
-      <path fill="#E6D3BC" d="M30.5,52.3a23.5,5.6 0,0 1,47 0C70,49.8 38,49.8 30.5,52.3z"/>
-    </g>
-  </svg>
+  <!-- Same logo as the app icon -->
+  <img class="logo" src="logo.svg" alt="">
 
-  <h1>Çorba Kasesi</h1>
-  <p class="tagline">Android için</p>
+  <h1>DeltaTR</h1>
+  <p class="tagline">Deltarune'u Android telefonunda Türkçe oyna</p>
+  <a class="source" href="https://github.com/Mercimekcik/DeltaTR">
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+      <path d="M8 7l-5 5 5 5"/><path d="M16 7l5 5-5 5"/>
+    </svg>
+    Kaynak kodu (GitHub)
+  </a>
 
   <!-- Points at the releases page until the script finds the APK of the latest release -->
-  <a id="download" class="download" href="https://github.com/Mercimekcik/dev.mercimekcik.corbakasesi/releases/latest">
+  <a id="download" class="download" href="https://github.com/Mercimekcik/DeltaTR/releases/latest">
     <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
       <path d="M12 4v11"/><path d="M7 10l5 5 5-5"/><path d="M5 20h14"/>
     </svg>
@@ -116,24 +133,92 @@
     <p id="notes" class="notes"></p>
   </section>
 
+  <section class="card warning">
+    <h2>Dur, önce bunu oku!</h2>
+    <p>Bu uygulamanın içinde oyun <b>YOK</b>. Deltarune'un sende olması gerekiyor. O Deltarune da tertemiz olmalı:</p>
+    <ul>
+      <li>Mod kurulu <b>OLMAYACAK</b>.</li>
+      <li>Türkçe yama dahil hiçbir yama kurulu <b>OLMAYACAK</b>. Türkçe yamayı uygulama kendisi kuruyor.</li>
+      <li>İçindeki hiçbir dosya değiştirilmiş ya da silinmiş <b>OLMAYACAK</b>.</li>
+      <li>Oyunun <b>EN SON</b> sürümü olacak. Demo değil, tam sürüm.</li>
+    </ul>
+    <p><b>Bunlardan birine bile uymazsan ÇALIŞMAZ.</b></p>
+  </section>
+
   <section class="card">
-    <h2>Nasıl kurulur?</h2>
+    <h2>1. Oyunu telefonuna kopyala</h2>
     <ol>
-      <li>Yukarıdaki butonla APK dosyasını indir.</li>
-      <li>İndirme bitince dosyayı aç. Android, tarayıcının uygulama yüklemesine izin vermeni isterse <b>Ayarlar</b>'a gidip izin ver ve geri dön.</li>
-      <li><b>Yükle</b> ya da <b>Güncelle</b>'ye bas.</li>
+      <li>Bilgisayarında Steam'i aç, <b>Kütüphane</b>'ye gir.</li>
+      <li>Deltarune kurulu değilse kur. Kurulu ama temiz olduğundan emin değilsen kaldır, yeniden indir.</li>
+      <li>Listede Deltarune'a <b>sağ tıkla</b>, <b>Yönet</b>'e gel, <b>Yerel dosyalara göz at</b>'a bas. Bir klasör açılacak.</li>
+      <li>Açılan klasörde <code>data.win</code> dosyasını ve <code>chapter1_windows</code> gibi klasörleri görüyorsan doğru yerdesin. Hiçbirini açma, silme, değiştirme.</li>
+      <li>Bir üst klasöre çık. <code>DELTARUNE</code> adında bir klasör göreceksin, lazım olan o.</li>
+      <li>Telefonunu kabloyla bilgisayara bağla. Telefonda çıkan USB bildirimine bas, <b>Dosya aktarımı</b>'nı seç.</li>
+      <li><code>DELTARUNE</code> klasörünün <b>tamamını</b> telefonundaki <b>Download</b> klasörünün içine kopyala. Kopyalama bitmeden kabloyu çekme.</li>
     </ol>
-    <p class="hint">Güncellerken eski sürümü silme, yeni sürümü üstüne kur. Böyle yaparsan kayıtların silinmez.</p>
+    <p class="hint">Telefonunda en az 3 GB boş yer olsun. Klasör yerine zip de olur: <code>DELTARUNE</code> klasörünü zip yapıp telefonuna at.</p>
+  </section>
+
+  <section class="card">
+    <h2>2. Uygulamayı kur</h2>
+    <ol>
+      <li>Bu sayfayı <b>telefonunda</b> aç, yukarıdaki indirme butonuna bas.</li>
+      <li>İndirme bitince inen dosyaya bas.</li>
+      <li>Telefon izin vermiyorsa korkma: <b>Ayarlar</b>'a bas, <b>Bu kaynaktan izin ver</b>'i aç, geri dön.</li>
+      <li><b>Yükle</b>'ye bas, bitince uygulamayı aç.</li>
+    </ol>
+    <p class="hint">Güncellerken eski sürümü silme, yenisini üstüne kur. Silersen kayıtların da gider.</p>
+  </section>
+
+  <section class="card">
+    <h2>3. Oyunu uygulamaya ekle ve oyna</h2>
+    <ol>
+      <li><b>Klasör Seç</b>'e bas. Çıkan uyarıyı oku, <b>Oyunum temiz, seç</b>'e bas.</li>
+      <li><b>Download</b>'a gir, sonra <code>DELTARUNE</code> klasörünün <b>içine</b> gir. Alttaki <b>Bu klasörü kullan</b>'a bas, sorarsa izin ver.</li>
+      <li>Yüzde dolana kadar bekle. Uygulamayı kapatma.</li>
+      <li>Wi-Fi'daysan Türkçe yama kendiliğinden iner ve kurulur. Mobil verideysen <b>İndir ve Kur</b>'a bas. Birkaç dakika sürebilir, donmadı, bekle.</li>
+      <li><b>Başlat</b>'a bas. Bu kadar.</li>
+    </ol>
+    <p class="hint">Oyun açıldıktan sonra Download'daki <code>DELTARUNE</code> klasörünü silebilirsin, uygulama kendi kopyasını kullanıyor.</p>
+  </section>
+
+  <section class="card">
+    <h2>Çalışmadı mı?</h2>
+    <dl class="credits">
+      <dt>"data.win bulunamadı" ya da "data.win yok" diyor</dt>
+      <dd>Yanlış klasörü seçtin. İçinde <code>data.win</code> ve bölüm klasörleri olan <code>DELTARUNE</code> klasörünü seç.</dd>
+      <dt>"Yama bu Deltarune sürümüne uymuyor" diyor</dt>
+      <dd>Oyunun temiz ya da güncel değil. Steam'den kaldır, yeniden indir, en baştan kopyala. Deltarune yeni güncellendiyse yamanın da güncellenmesini beklemen gerekebilir.</dd>
+      <dt>"Yeterli boş alan yok" diyor</dt>
+      <dd>Telefonunda yer aç, tekrar dene.</dd>
+    </dl>
+  </section>
+
+  <section class="card">
+    <h2>Emeği geçenler</h2>
+    <dl class="credits">
+      <dt>Deltarune</dt>
+      <dd>Toby Fox ve ekibi. <a href="https://deltarune.com">deltarune.com</a></dd>
+      <dt>Oyun motoru</dt>
+      <dd><a href="https://github.com/ButterscotchRunner/Butterscotch">Butterscotch</a>, açık kaynak GameMaker runtime'ı (AGPL-3.0)</dd>
+      <dt>Türkçe yama</dt>
+      <dd>BluesoulÇeviri ve çeviri ekibi. <a href="https://gamebanana.com/mods/763271">GameBanana sayfası</a> (CC BY-NC-ND 4.0)</dd>
+      <dt>Kayıt düzenleyici</dt>
+      <dd><a href="https://github.com/tennaproject/tenna-editor">Tenna Editor</a>'ün değiştirilmiş sürümü (zlib)</dd>
+      <dt>Oyun çerçeveleri</dt>
+      <dd><a href="https://github.com/IruzzArcana/NXRUNE">NXRUNE</a>, IruzzArcana</dd>
+      <dt>Android uygulaması</dt>
+      <dd><a href="https://github.com/Mercimekcik/DeltaTR">DeltaTR</a>, Mercimekcik (AGPL-3.0)</dd>
+    </dl>
   </section>
 </main>
 
 <footer>
-  Çorba Kasesi, açık kaynak <a href="https://github.com/ButterscotchRunner/Butterscotch">Butterscotch</a> GameMaker runtime'ı üzerine kurulu ve
-  GNU AGPL-3.0 ile lisanslı. <a href="https://github.com/Mercimekcik/dev.mercimekcik.corbakasesi">Kaynak kodu</a>
+  DeltaTR resmi olmayan bir hayran projesidir, Toby Fox ile bir bağlantısı yoktur. Deltarune adı ve oyunun hakları sahiplerine aittir.
 </footer>
 
 <script>
-  const REPO = "Mercimekcik/dev.mercimekcik.corbakasesi";
+  const REPO = "Mercimekcik/DeltaTR";
   const button = document.getElementById("download");
   const label = document.getElementById("download-label");
   const meta = document.getElementById("meta");

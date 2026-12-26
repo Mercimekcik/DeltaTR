@@ -28,7 +28,6 @@ data class GameEntry(
     val enablePhysicalControllers: Boolean = true,
     /** When true, a physical (USB/Bluetooth) keyboard feeds the GML keyboard_* builtins. Default on; turn off for games that misbehave with a keyboard attached. */
     val enablePhysicalKeyboard: Boolean = true,
-    val enableWidescreenHack: Boolean = false,
     val postProcessing: PostProcessingSettings = PostProcessingSettings(),
 ) {
     // Mirrors the YoYoOperatingSystem enum in Butterscotch's runner.h. nativeValue MUST match the
@@ -85,6 +84,8 @@ data class GameEntry(
     enum class PostProcessingShader(val fancyName: String) {
         OFF("Kapalı"),
         CRT("Tüplü TV Efekti"),
+        INVERT("Ters Renkler"),
+        FLIP("Baş Aşağı"),
     }
 
     // Per-effect strengths for the CRT shader, each a 0.0..1.0 fraction fed straight to the matching shader uniform. 1.0 keeps the shader's baseline look, 0.0 disables that effect

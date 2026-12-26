@@ -1,6 +1,6 @@
 {
     "id": "a28067d5-e1fb-41f8-bf53-9dcd88b120a2",
-    "fancyName": "UNDERTALE",
+    "fancyName": "DELTARUNE",
     "orientation": "PORTRAIT",
     "elements": [
         {
@@ -90,6 +90,22 @@
             "positionY": 0.11249999701976776,
             "scale": 0.10981482267379761,
             "opacity": 1.0
+        },
+        {
+            "type": "Key",
+            "id": "8a1d2f6e-4c3b-4a7e-b5d9-0e6f1c2a9b73",
+            "positionX": 0.0625,
+            "positionY": 0.11249999701976776,
+            "scale": 0.109228,
+            "opacity": 1.0,
+            "label": null,
+            "trigger": {
+                "type": "Press"
+            },
+            "binding": {
+                "type": "Keyboard",
+                "vk": 27
+            }
         }
     ]
 }

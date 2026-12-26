@@ -38,6 +38,18 @@ class Haptics(context: Context) {
         }
     }
 
+    // Follows the howl of the start screen: strong at first, then fading away
+    fun howl() {
+        val vibrator = vibrator ?: return
+        if (!vibrator.hasVibrator()) return
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && vibrator.hasAmplitudeControl()) {
+            vibrator.vibrate(VibrationEffect.createWaveform(longArrayOf(400, 1200, 800, 600), intArrayOf(255, 160, 90, 40), -1))
+        } else {
+            @Suppress("DEPRECATION")
+            vibrator.vibrate(1500)
+        }
+    }
+
     // No amplitude control, so spread strength across a 8..40ms pulse instead
     private fun durationFor(pct: Int): Long = (8 + (pct / 100f) * 32f).toLong()
 }

@@ -230,7 +230,7 @@ fun MouseButtonOverrideButton(
                 modifier = Modifier.fillMaxSize()
             )
         } else if (pixel) {
-            PixelButtonFace(PixelIcons.MOUSE, pressed = isActive)
+            PixelButtonFace(PixelIcons.MOUSE, pressed = isActive, rounded = false)
         } else {
             Icon(
                 imageVector = Icons.Default.Mouse,

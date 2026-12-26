@@ -1,0 +1,313 @@
+diff --git a/src/android/main.c b/src/android/main.c
+index b5b2356..8f837d8 100644
+--- a/src/android/main.c
++++ b/src/android/main.c
+@@ -8,6 +8,7 @@
+ #include <GLES3/gl3.h>
+ 
+ #include "common.h"
++#include "console_border.h"
+ #include "data_win.h"
+ #include "runner.h"
+ #include "overlay_file_system.h"
+@@ -59,6 +60,64 @@ static jclass gNativeClass = nullptr;
+ static jmethodID gOnTitleChangedMethod = nullptr;
+ static jmethodID gOnGameSizeChangedMethod = nullptr;
+ 
++// Window size the game asked for with window_set_size (0x0 until it does). The host sizes the surface it hands
++// to stepAndDraw to this aspect ratio, so games that draw the application surface themselves relative to
++// window_get_width/height (Deltarune's border, Undertale widescreen mods) fill the screen instead of drawing a
++// wide picture into a 4:3 window.
++static int32_t gRequestedWindowW = 0;
++static int32_t gRequestedWindowH = 0;
++// Last size sent to Kotlin through onGameSizeChanged
++static int32_t gReportedGameW = 0;
++static int32_t gReportedGameH = 0;
++
++// Screen size from the host (setDisplaySize), landscape ordered. Games size their window from it, e.g. Deltarune
++// only switches to its 16:9 bordered window when the display is bigger than 1280x720.
++static int32_t gDisplayW = 0;
++static int32_t gDisplayH = 0;
++
++// Folder with the border pictures of the console versions (setConsoleBorders), nullptr when the player doesn't want borders
++static char* gBorderImageDir = nullptr;
++// The running game draws borders: its window is always CONSOLE_BORDER_WINDOW_W x _H and the host scales the result
++static bool gBorderActive = false;
++
++static bool androidGetDisplaySize(int32_t* outW, int32_t* outH) {
++    if (gDisplayW <= 0 || gDisplayH <= 0) return false;
++    if (outW != nullptr) *outW = gDisplayW;
++    if (outH != nullptr) *outH = gDisplayH;
++    return true;
++}
++
++// Set by the game with window_set_fullscreen, the window then has the size of the display. Without these callbacks
++// window_get_fullscreen is always true: Deltarune saves that and never sizes its window again.
++static bool gFullscreen = false;
++
++static bool androidGetWindowFullscreen(void) {
++    return gFullscreen;
++}
++
++static void androidSetWindowFullscreen(bool fullscreen) {
++    gFullscreen = fullscreen;
++}
++
++static JNIEnv* getEnvNoAttach(void);
++
++static void androidSetWindowSize(int32_t width, int32_t height) {
++    gRequestedWindowW = width;
++    gRequestedWindowH = height;
++}
++
++static void reportGameSize(int32_t width, int32_t height) {
++    if (0 >= width || 0 >= height) return;
++    if (width == gReportedGameW && height == gReportedGameH) return;
++    gReportedGameW = width;
++    gReportedGameH = height;
++    logInfo("Game size is now %dx%d (window_set_size %dx%d)", width, height, gRequestedWindowW, gRequestedWindowH);
++    JNIEnv* env = getEnvNoAttach();
++    if (env != nullptr && gNativeClass != nullptr && gOnGameSizeChangedMethod != nullptr) {
++        (*env)->CallStaticVoidMethod(env, gNativeClass, gOnGameSizeChangedMethod, (jint) width, (jint) height);
++    }
++}
++
+ static JNIEnv* getEnvNoAttach(void) {
+     if (gJvm == nullptr) return nullptr;
+     JNIEnv* env = nullptr;
+@@ -83,7 +142,11 @@ void platformLog(const logType type, const char *format, va_list va) {
+             break;
+     }
+ 
+-    __android_log_vprint(prio, LOG_TAG, format, va);
++    // Printing uses up the va_list (it crashes on x86_64 when it's read again), so logcat gets its own copy
++    va_list logcatVa;
++    va_copy(logcatVa, va);
++    __android_log_vprint(prio, LOG_TAG, format, logcatVa);
++    va_end(logcatVa);
+ 
+     if (gLog != nullptr) {
+         vfprintf(gLog, format, va);
+@@ -141,7 +204,8 @@ JNIEXPORT void JNICALL JNI_FN(init)(MAYBE_UNUSED JNIEnv* env, MAYBE_UNUSED jclas
+ JNIEXPORT jint JNICALL JNI_FN(getTargetFrameHz)(MAYBE_UNUSED JNIEnv* env, MAYBE_UNUSED jclass cls) {
+     Runner* runner = gRunner;
+     if (runner == nullptr || runner->currentRoom == nullptr) return 0;
+-    return (jint) runner->currentRoom->speed;
++    // game_set_speed / room_speed apply to the whole game, not only the room they were called in (60 FPS mods)
++    return (jint) (Runner_getEffectiveGameSpeed(runner) + 0.5);
+ }
+ 
+ // Fills out[4] with the letterboxed game viewport (x, y, w, h) in window pixels, as computed by the last stepAndDraw.
+@@ -181,6 +245,26 @@ JNIEXPORT void JNICALL JNI_FN(gotoRoom)(MAYBE_UNUSED JNIEnv* env, MAYBE_UNUSED j
+     runner->pendingRoom = roomIndex;
+ }
+ 
++JNIEXPORT void JNICALL JNI_FN(setDisplaySize)(MAYBE_UNUSED JNIEnv* env, MAYBE_UNUSED jclass cls, jint width, jint height) {
++    // Desktop games expect a landscape monitor
++    gDisplayW = (int32_t) (width > height ? width : height);
++    gDisplayH = (int32_t) (width > height ? height : width);
++}
++
++// Used from the next runner on, null turns the borders off
++JNIEXPORT void JNICALL JNI_FN(setConsoleBorders)(JNIEnv* env, MAYBE_UNUSED jclass cls, jstring jImageDir) {
++    free(gBorderImageDir);
++    gBorderImageDir = nullptr;
++    if (jImageDir == nullptr) return;
++    const char* imageDir = (*env)->GetStringUTFChars(env, jImageDir, nullptr);
++    gBorderImageDir = safeStrdup(imageDir);
++    (*env)->ReleaseStringUTFChars(env, jImageDir, imageDir);
++}
++
++JNIEXPORT jboolean JNICALL JNI_FN(hasConsoleBorder)(MAYBE_UNUSED JNIEnv* env, MAYBE_UNUSED jclass cls) {
++    return gBorderActive ? JNI_TRUE : JNI_FALSE;
++}
++
+ JNIEXPORT void JNICALL JNI_FN(setWidescreenHackAspectRatio)(MAYBE_UNUSED JNIEnv* env, MAYBE_UNUSED jclass cls, jfloat aspectRatio) {
+     gWidescreenHackAspectRatio = aspectRatio;
+ }
+@@ -350,6 +434,12 @@ static bool startRunnerFromPath(const char* dataWinPath, const char* savesPath,
+     bsGetDirname(bundleDir);
+ 
+     VMContext* vm = VM_create(dataWin);
++    gBorderActive = gBorderImageDir != nullptr && ConsoleBorder_apply(vm, gBorderImageDir, savesPath);
++    if (gBorderActive) {
++        // The first room already asks for the window size, before the first stepAndDraw
++        gWindowW = CONSOLE_BORDER_WINDOW_W;
++        gWindowH = CONSOLE_BORDER_WINDOW_H;
++    }
+     Renderer* renderer = GLRenderer_create();
+     ((GLModernRenderer*) renderer)->hostFramebuffer = gHostFramebuffer;
+     ((GLRenderer*) renderer)->textureFormat = GL_RGBA;
+@@ -367,6 +457,10 @@ static bool startRunnerFromPath(const char* dataWinPath, const char* savesPath,
+     runner->setWindowTitle = setWindowTitle;
+     runner->windowHasFocus = nullptr;
+     runner->getWindowSize = androidGetWindowSize;
++    runner->setWindowSize = androidSetWindowSize;
++    runner->getDisplaySize = androidGetDisplaySize;
++    runner->getWindowFullscreen = androidGetWindowFullscreen;
++    runner->setWindowFullscreen = androidSetWindowFullscreen;
+     if (gameArgs != nullptr) {
+         Runner_setGameArgs(runner, gameArgs, (int32_t) arrlen(gameArgs));
+     }
+@@ -375,10 +469,7 @@ static bool startRunnerFromPath(const char* dataWinPath, const char* savesPath,
+     if (initialTitle == nullptr || initialTitle[0] == '\0') initialTitle = dataWin->gen8.name;
+     setWindowTitle(initialTitle);
+ 
+-    JNIEnv* env = getEnvNoAttach();
+-    if (env != nullptr && gNativeClass != nullptr && gOnGameSizeChangedMethod != nullptr) {
+-        (*env)->CallStaticVoidMethod(env, gNativeClass, gOnGameSizeChangedMethod, (jint) dataWin->gen8.defaultWindowWidth, (jint) dataWin->gen8.defaultWindowHeight);
+-    }
++    reportGameSize((int32_t) dataWin->gen8.defaultWindowWidth, (int32_t) dataWin->gen8.defaultWindowHeight);
+ 
+     Runner_initFirstRoom(runner);
+ 
+@@ -423,6 +514,11 @@ JNIEXPORT jboolean JNICALL JNI_FN(startRunner)(JNIEnv* env, MAYBE_UNUSED jclass
+         return JNI_FALSE;
+     }
+     gHostFramebuffer = (GLuint) jHostFramebuffer;
++    // A new game starts from its own default window size. A game_change keeps the window like the desktop does:
++    // Deltarune's chapters don't size it again when started from the launcher.
++    gRequestedWindowW = 0;
++    gRequestedWindowH = 0;
++    gFullscreen = false;
+     const char* dataWinPath = (*env)->GetStringUTFChars(env, jDataWinPath, nullptr);
+     const char* savesPath   = (*env)->GetStringUTFChars(env, jSavesPath,   nullptr);
+     char** gameArgs = nullptr;
+@@ -779,6 +875,22 @@ JNIEXPORT jint JNICALL JNI_FN(stepAndDraw)(MAYBE_UNUSED JNIEnv* env, MAYBE_UNUSE
+     // gameW/gameH include the widescreen expansion at this point, so the mouse mapping maps across the expanded view instead of the original room size
+     Runner_beginFrame(runner, gameW, gameH, winW, winH, winW, winH);
+ 
++    // With a border the game scales its picture by a whole number and centers it, the GUI and the mouse belong to that rectangle
++    int32_t borderScale = gBorderActive ? (winW / gameW < winH / gameH ? winW / gameW : winH / gameH) : 0;
++    if (borderScale > 0) {
++        runner->viewportW = gameW * borderScale;
++        runner->viewportH = gameH * borderScale;
++        runner->viewportX = (winW - runner->viewportW) / 2;
++        runner->viewportY = (winH - runner->viewportH) / 2;
++        runner->guiRectX = runner->viewportX;
++        runner->guiRectY = runner->viewportY;
++        runner->guiRectW = runner->viewportW;
++        runner->guiRectH = runner->viewportH;
++    } else {
++        runner->guiRectW = 0;
++        runner->guiRectH = 0;
++    }
++
+     Runner_updateMousePosition(runner, winW, winH, gNormalizedCursorX * winW, gNormalizedCursorY * winH);
+ 
+     Runner_drawViews(runner, gameW, gameH, false);
+@@ -787,6 +899,20 @@ JNIEXPORT jint JNICALL JNI_FN(stepAndDraw)(MAYBE_UNUSED JNIEnv* env, MAYBE_UNUSE
+     runner->renderer->vtable->endFrameEnd(runner->renderer);
+     Runner_drawGUI(runner, winW, winH, gameW, gameH);
+ 
++    // The size the host should give the game from the next frame on: the display in fullscreen, the window it asked for, else its application
++    // surface (not when that is disabled, it then just mirrors the size we passed in), else the default window
++    if (gBorderActive) {
++        reportGameSize(CONSOLE_BORDER_WINDOW_W, CONSOLE_BORDER_WINDOW_H);
++    } else if (gFullscreen && gDisplayW > 0 && gDisplayH > 0) {
++        reportGameSize(gDisplayW, gDisplayH);
++    } else if (gRequestedWindowW > 0 && gRequestedWindowH > 0) {
++        reportGameSize(gRequestedWindowW, gRequestedWindowH);
++    } else if (runner->usingAppSurface) {
++        reportGameSize(runner->applicationWidth, runner->applicationHeight);
++    } else {
++        reportGameSize((int32_t) gen8->defaultWindowWidth, (int32_t) gen8->defaultWindowHeight);
++    }
++
+     // Only present this frame when there isn't a room change queued, to match the original runner
+     bool shouldSwap = (runner->pendingRoom == -1);
+     Runner_handlePendingRoomChange(runner);
+diff --git a/src/runner.h b/src/runner.h
+index d3ebc56..fc51403 100644
+--- a/src/runner.h
++++ b/src/runner.h
+@@ -760,6 +760,8 @@ struct Runner {
+     int32_t applicationSurfaceId;
+     void (*setWindowTitle)(const char* title);
+     bool (*getWindowSize)(int32_t* outW, int32_t* outH);
++    // Size of the screen for display_get_width/height; false (or unset) falls back to the application surface size
++    bool (*getDisplaySize)(int32_t* outW, int32_t* outH);
+     void (*setWindowSize)(int32_t width, int32_t height);
+     bool (*getWindowPosition)(int32_t* outX, int32_t* outY);
+     void (*setWindowPosition)(int32_t x, int32_t y);
+@@ -912,6 +914,9 @@ struct Runner {
+     // GUI-pass state: when inGuiPass is set, popping the surface stack empty must restore the GUI target + projection, not the room view.
+     bool inGuiPass;
+     int32_t guiPassW, guiPassH;
++    // Where Draw GUI goes in the window, for hosts that show the picture smaller than the window. Width 0: the whole window
++    int32_t guiRectX, guiRectY, guiRectW, guiRectH;
++    int32_t guiPassPortX, guiPassPortY;
+     int32_t guiPassPortW, guiPassPortH;
+     int32_t guiPassTarget;
+ 
+diff --git a/src/vm_builtins.c b/src/vm_builtins.c
+index 704942f..1163612 100644
+--- a/src/vm_builtins.c
++++ b/src/vm_builtins.c
+@@ -13969,11 +13969,19 @@ static int32_t resolveGuiHeight(Runner* runner) {
+ }
+ 
+ static RValue builtin_display_get_width(VMContext* ctx, MAYBE_UNUSED RValue* args, MAYBE_UNUSED int32_t argCount) {
+-    return RValue_makeReal(ctx->runner->applicationWidth);
++    Runner* runner = ctx->runner;
++    int32_t w = 0;
++    int32_t h = 0;
++    if (runner->getDisplaySize != nullptr && runner->getDisplaySize(&w, &h)) return RValue_makeReal((GMLReal) w);
++    return RValue_makeReal(runner->applicationWidth);
+ }
+ 
+ static RValue builtin_display_get_height(VMContext* ctx, MAYBE_UNUSED RValue* args, MAYBE_UNUSED int32_t argCount) {
+-    return RValue_makeReal(ctx->runner->applicationHeight);
++    Runner* runner = ctx->runner;
++    int32_t w = 0;
++    int32_t h = 0;
++    if (runner->getDisplaySize != nullptr && runner->getDisplaySize(&w, &h)) return RValue_makeReal((GMLReal) h);
++    return RValue_makeReal(runner->applicationHeight);
+ }
+ 
+ static RValue builtin_display_get_gui_width(MAYBE_UNUSED VMContext* ctx, MAYBE_UNUSED RValue* args, MAYBE_UNUSED int32_t argCount) {
+@@ -23371,7 +23379,12 @@ static bool videoAudioStart(Runner* runner, const char* url) {
+     int32_t streamIndex = audio->vtable->createStream(audio, wavPath);
+     if (streamIndex < 0) return false;
+     videoAudioStreamIndex = streamIndex;
+-    videoAudioWavPath = safeStrdup(wavPath);
++    // Reads resolve to the game's folder but deleteFile to the save folder, so remember where the file really is
++    videoAudioWavPath = runner->fileSystem->vtable->resolvePath(runner->fileSystem, wavPath);
++    if (videoAudioWavPath == nullptr || videoAudioWavPath[0] != '/') {
++        free(videoAudioWavPath);
++        videoAudioWavPath = safeStrdup(wavPath);
++    }
+     videoAudioInstanceId = audio->vtable->playSound(audio, streamIndex, 0, false);
+     if (videoAudioInstanceId >= SOUND_INSTANCE_ID_BASE) {
+         audio->vtable->setSoundGain(audio, videoAudioInstanceId, videoVolume, 0);
+@@ -23527,7 +23540,16 @@ static RValue builtin_video_close(VMContext* ctx, RValue* args, MAYBE_UNUSED int
+ }
+ 
+ static RValue builtin_video_draw(VMContext* ctx, RValue* args, MAYBE_UNUSED int32_t argCount) {
+-    if (videoSurfId == 0 && videoRunnin) videoSurfId = Renderer_createSurface(ctx->runner->renderer, video_w, video_h);
++    if (videoSurfId == 0 && videoRunnin) {
++        Renderer* renderer = ctx->runner->renderer;
++        videoSurfId = Renderer_createSurface(renderer, video_w, video_h);
++        // A new surface holds whatever was in that memory, and the game draws it even if there is no picture yet
++        if (videoSurfId != 0 && renderer->vtable->surfaceUploadPixels != nullptr) {
++            uint8_t* empty = safeCalloc((size_t)video_w * (size_t)video_h, 4);
++            renderer->vtable->surfaceUploadPixels(renderer, videoSurfId, video_w, video_h, empty);
++            free(empty);
++        }
++    }
+     if (videoSurfId != 0 && videoRunnin) video_process(ctx->runner);
+     GMLArray* out = GMLArray_create(ctx->dataWin, 2);
+     *GMLArray_slot(out, 1) = RValue_makeReal(videoSurfId);
+@@ -23559,9 +23581,9 @@ static RValue builtin_video_get_format(VMContext* ctx, RValue* args, MAYBE_UNUSE
+ }
+ 
+ static RValue builtin_video_get_status(VMContext* ctx, RValue* args, MAYBE_UNUSED int32_t argCount) {
+-    if (videoDecoder == nullptr) return RValue_makeReal(1);
+-    bool playing = videoRunnin && videoDecoder->vtable->isRunning(videoDecoder) && !videoDecoder->vtable->isPaused(videoDecoder);
+-    return RValue_makeReal(!playing);
++    // video_status_closed, video_status_playing and video_status_paused
++    if (videoDecoder == nullptr || !videoRunnin || !videoDecoder->vtable->isRunning(videoDecoder)) return RValue_makeReal(0);
++    return RValue_makeReal(videoDecoder->vtable->isPaused(videoDecoder) ? 3 : 2);
+ }
+ 
+ static RValue builtin_video_get_duration(VMContext* ctx, RValue* args, MAYBE_UNUSED int32_t argCount) {

@@ -90,6 +90,22 @@
             "positionY": 0.0625,
             "scale": 0.10746914148330688,
             "opacity": 1.0
+        },
+        {
+            "type": "Key",
+            "id": "3c8e1f4a-6b2d-4e9a-9f1c-2d7b5a8e0c41",
+            "positionX": 0.04375,
+            "positionY": 0.0625,
+            "scale": 0.106883,
+            "opacity": 1.0,
+            "label": null,
+            "trigger": {
+                "type": "Press"
+            },
+            "binding": {
+                "type": "Keyboard",
+                "vk": 27
+            }
         }
     ]
 }

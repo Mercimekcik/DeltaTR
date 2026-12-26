@@ -1,0 +1,1 @@
+import{n as e,t}from"./chunk-react-CZabQ5V4.js";import{c as n,o as r}from"./chunk-common-C57J9Kvs.js";var i=e(),a=t();function o(){let e=(0,i.c)(1),t;return e[0]===Symbol.for(`react.memo_cache_sentinel`)?(t=(0,a.jsx)(n,{chapter:2,children:(0,a.jsx)(r,{chapter:2})}),e[0]=t):t=e[0],t}export{o as StoryChapter2};

@@ -1,0 +1,677 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 05f006a..9cafa57 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -207,10 +207,10 @@ else()
+ endif()
+ 
+ # Video playback backend
+-set(VIDEO_BACKEND "ffmpeg" CACHE STRING "Video playback backend (ffmpeg or none)")
++set(VIDEO_BACKEND "ffmpeg" CACHE STRING "Video playback backend (ffmpeg, mediacodec (Android) or none)")
+ set(BUTTERSCOTCH_FFMPEG_STATIC_LIBS "")
+ 
+-if(NOT VIDEO_BACKEND STREQUAL "ffmpeg" AND NOT VIDEO_BACKEND STREQUAL "none")
++if(NOT VIDEO_BACKEND STREQUAL "ffmpeg" AND NOT VIDEO_BACKEND STREQUAL "mediacodec" AND NOT VIDEO_BACKEND STREQUAL "none")
+     message(FATAL_ERROR "Invalid VIDEO_BACKEND: ${VIDEO_BACKEND}")
+ endif()
+ 
+@@ -272,6 +272,9 @@ if(VIDEO_BACKEND STREQUAL "ffmpeg")
+         add_compile_definitions(BUTTERSCOTCH_VIDEO_NULL)
+         set(BUTTERSCOTCH_VIDEO_NULL 1)
+     endif()
++elseif(VIDEO_BACKEND STREQUAL "mediacodec")
++    set(BUTTERSCOTCH_MEDIACODEC 1)
++    target_link_libraries(butterscotch PRIVATE mediandk)
+ else()
+     # VIDEO_BACKEND=none
+     add_compile_definitions(BUTTERSCOTCH_VIDEO_NULL)
+@@ -398,6 +401,8 @@ endif()
+ # Video playback source
+ if(BUTTERSCOTCH_FFMPEG)
+     target_sources(butterscotch PRIVATE src/video/ffmpeg/ffmpeg.c)
++elseif(BUTTERSCOTCH_MEDIACODEC)
++    target_sources(butterscotch PRIVATE src/video/mediacodec/mediacodec.c)
+ elseif(BUTTERSCOTCH_VIDEO_NULL)
+     target_sources(butterscotch PRIVATE src/video/null_video.c)
+ endif()
+diff --git a/src/video/mediacodec/mediacodec.c b/src/video/mediacodec/mediacodec.c
+new file mode 100644
+index 0000000..da49715
+--- /dev/null
++++ b/src/video/mediacodec/mediacodec.c
+@@ -0,0 +1,635 @@
++#include "video.h"
++
++#include "gettime.h"
++
++#include <android/log.h>
++#include <fcntl.h>
++#include <media/NdkMediaCodec.h>
++#include <media/NdkMediaExtractor.h>
++#include <media/NdkMediaFormat.h>
++#include <pthread.h>
++#include <stdatomic.h>
++#include <sys/stat.h>
++#include <unistd.h>
++
++// Video playback through the decoders of Android itself (NDK MediaCodec), so the app doesn't have to ship FFmpeg.
++
++#define LOG_TAG "ButterscotchVideo"
++#define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, LOG_TAG, __VA_ARGS__)
++#define LOGI(...) __android_log_print(ANDROID_LOG_INFO, LOG_TAG, __VA_ARGS__)
++
++// From MediaCodecInfo.CodecCapabilities and MediaFormat, the NDK has no constants for these
++#define COLOR_FORMAT_I420 19
++#define COLOR_FORMAT_YUV420_FLEXIBLE 0x7F420888
++#define COLOR_RANGE_FULL 1
++#define COLOR_STANDARD_BT709 1
++
++#define FIRST_FRAME_TIMEOUT_NANOS 2000000000ull
++#define AUDIO_STALL_TIMEOUT_NANOS 2000000000ull
++// The clock doesn't run on while the app is in the background
++#define MAX_CLOCK_STEP_SECONDS 0.25
++
++// Sound that has to be decoded before playback starts, the rest follows in the background. The audio system reads up to two
++// seconds ahead
++#define AUDIO_LEAD_SECONDS 3
++
++// Where the pixels are in an output buffer
++typedef struct {
++    size_t offset;
++    size_t step, stride; // Bytes from one sample to the next, and from one row to the next
++} Plane;
++
++typedef struct {
++    Plane planes[3]; // Y, U, V
++    int32_t cropLeft, cropTop, colorFormat;
++    bool fullRange, bt709;
++} FrameLayout;
++
++// Decodes the sound into a WAV on its own thread
++typedef struct {
++    pthread_t thread;
++    pthread_mutex_t mutex;
++    pthread_cond_t changed;
++    bool ready, failed; // Guarded by the mutex
++    atomic_bool cancelled;
++
++    int fd, wavFd;
++    AMediaExtractor* extractor;
++    AMediaCodec* codec;
++    int32_t channels, sampleRate;
++    int64_t durationUs;
++} SoundJob;
++
++typedef struct {
++    int fd;
++    AMediaExtractor* extractor;
++    AMediaCodec* codec;
++    uint8_t* pixels; // RGBA
++    int32_t width, height;
++    FrameLayout layout; // Of the frames that come out of the decoder now
++    SoundJob* sound;    // Null if there is none
++
++    ssize_t pendingIndex; // Decoded frame that isn't due yet, -1 if there is none
++    AMediaCodecBufferInfo pendingInfo;
++    FrameLayout pendingLayout; // The layout can change from one frame to the next
++    int64_t firstPtsUs;   // -1 until the first frame
++
++    double durationSeconds;
++    double clockSeconds;
++    double presentedSeconds;
++    double masterSeconds; // Position of the video's sound, negative if there is none
++    uint64_t lastNanos;
++
++    bool inputEnded, outputEnded, hasFrame, finished, paused, loop;
++} McDecoder;
++
++static AMediaExtractor* openExtractor(const char* path, int* outFd) {
++    int fd = open(path, O_RDONLY | O_CLOEXEC);
++    if (fd < 0) return nullptr;
++    struct stat st;
++    AMediaExtractor* extractor = AMediaExtractor_new();
++    if (extractor == nullptr || fstat(fd, &st) != 0 || AMediaExtractor_setDataSourceFd(extractor, fd, 0, st.st_size) != AMEDIA_OK) {
++        if (extractor != nullptr) AMediaExtractor_delete(extractor);
++        close(fd);
++        return nullptr;
++    }
++    *outFd = fd;
++    return extractor;
++}
++
++// Selects the first track of a kind ("video/" or "audio/") and returns its format
++static AMediaFormat* selectTrack(AMediaExtractor* extractor, const char* kind, const char** outMime) {
++    size_t count = AMediaExtractor_getTrackCount(extractor);
++    for (size_t i = 0; i < count; i++) {
++        AMediaFormat* format = AMediaExtractor_getTrackFormat(extractor, i);
++        const char* mime = nullptr;
++        if (AMediaFormat_getString(format, AMEDIAFORMAT_KEY_MIME, &mime) && strncmp(mime, kind, strlen(kind)) == 0
++            && AMediaExtractor_selectTrack(extractor, i) == AMEDIA_OK) {
++            *outMime = mime; // Owned by the format
++            return format;
++        }
++        AMediaFormat_delete(format);
++    }
++    return nullptr;
++}
++
++static AMediaCodec* startCodec(AMediaCodec* codec, AMediaFormat* format) {
++    if (codec == nullptr) return nullptr;
++    if (AMediaCodec_configure(codec, format, nullptr, nullptr, 0) == AMEDIA_OK && AMediaCodec_start(codec) == AMEDIA_OK) return codec;
++    AMediaCodec_delete(codec);
++    return nullptr;
++}
++
++static AMediaCodec* createVideoCodec(const char* mime, AMediaFormat* format) {
++    AMediaFormat_setInt32(format, AMEDIAFORMAT_KEY_COLOR_FORMAT, COLOR_FORMAT_YUV420_FLEXIBLE);
++    AMediaCodec* codec = nullptr;
++    if (strcmp(mime, "video/avc") == 0) {
++        // Android's own software decoder first: easily fast enough for these small videos, and the same on every device
++        codec = startCodec(AMediaCodec_createCodecByName("c2.android.avc.decoder"), format);
++        if (codec == nullptr) codec = startCodec(AMediaCodec_createCodecByName("OMX.google.h264.decoder"), format);
++    }
++    return codec != nullptr ? codec : startCodec(AMediaCodec_createDecoderByType(mime), format);
++}
++
++// Hands as much input to the codec as it takes right now
++static void feedCodec(AMediaCodec* codec, AMediaExtractor* extractor, bool* ended) {
++    while (!*ended) {
++        ssize_t index = AMediaCodec_dequeueInputBuffer(codec, 0);
++        if (index < 0) return;
++        size_t capacity = 0;
++        uint8_t* buffer = AMediaCodec_getInputBuffer(codec, (size_t)index, &capacity);
++        ssize_t size = buffer != nullptr ? AMediaExtractor_readSampleData(extractor, buffer, capacity) : -1;
++        if (size < 0) {
++            AMediaCodec_queueInputBuffer(codec, (size_t)index, 0, 0, 0, AMEDIACODEC_BUFFER_FLAG_END_OF_STREAM);
++            *ended = true;
++            return;
++        }
++        AMediaCodec_queueInputBuffer(codec, (size_t)index, 0, (size_t)size, (uint64_t)AMediaExtractor_getSampleTime(extractor), 0);
++        AMediaExtractor_advance(extractor);
++    }
++}
++
++// ===[ Picture ]===
++
++static int32_t formatInt(AMediaFormat* format, const char* key, int32_t fallback) {
++    int32_t value;
++    return AMediaFormat_getInt32(format, key, &value) ? value : fallback;
++}
++
++// Newer Android versions describe the planes exactly (struct MediaImage2 of the platform). The keys "stride" and
++// "slice-height" can't say everything: Pixels put V before U in some frames, and then give a wrong slice height
++static bool readImageData(AMediaFormat* format, FrameLayout* layout) {
++    enum { TYPE, PLANE_COUNT, WIDTH, HEIGHT, BIT_DEPTH, BIT_DEPTH_ALLOCATED, FIRST_PLANE };
++    enum { OFFSET, COLUMN_STEP, ROW_STEP, COLUMN_SUBSAMPLING, ROW_SUBSAMPLING, PLANE_FIELDS };
++    uint32_t image[FIRST_PLANE + 3 * PLANE_FIELDS];
++    void* data = nullptr;
++    size_t size = 0;
++    if (!AMediaFormat_getBuffer(format, "image-data", &data, &size) || size < sizeof(image)) return false;
++    memcpy(image, data, sizeof(image));
++    if (image[TYPE] != 1 || image[PLANE_COUNT] != 3 || image[BIT_DEPTH_ALLOCATED] != 8) return false;
++    Plane planes[3];
++    for (int32_t i = 0; i < 3; i++) {
++        const uint32_t* plane = &image[FIRST_PLANE + i * PLANE_FIELDS];
++        uint32_t subsampling = i == 0 ? 1 : 2;
++        if (plane[COLUMN_SUBSAMPLING] != subsampling || plane[ROW_SUBSAMPLING] != subsampling) return false;
++        if ((int32_t)plane[COLUMN_STEP] <= 0 || (int32_t)plane[ROW_STEP] <= 0) return false;
++        planes[i] = (Plane){ .offset = plane[OFFSET], .step = plane[COLUMN_STEP], .stride = plane[ROW_STEP] };
++    }
++    memcpy(layout->planes, planes, sizeof(planes));
++    return true;
++}
++
++static void readOutputFormat(McDecoder* d) {
++    AMediaFormat* format = AMediaCodec_getOutputFormat(d->codec);
++    if (format == nullptr) return;
++    FrameLayout* layout = &d->layout;
++    layout->cropLeft = formatInt(format, "crop-left", 0);
++    layout->cropTop = formatInt(format, "crop-top", 0);
++    layout->colorFormat = formatInt(format, AMEDIAFORMAT_KEY_COLOR_FORMAT, COLOR_FORMAT_I420);
++    layout->fullRange = formatInt(format, "color-range", 0) == COLOR_RANGE_FULL;
++    layout->bt709 = formatInt(format, "color-standard", 0) == COLOR_STANDARD_BT709;
++    if (!readImageData(format, layout)) {
++        int32_t width = formatInt(format, AMEDIAFORMAT_KEY_WIDTH, d->width), height = formatInt(format, AMEDIAFORMAT_KEY_HEIGHT, d->height);
++        int32_t strideValue = formatInt(format, AMEDIAFORMAT_KEY_STRIDE, 0), sliceHeight = formatInt(format, "slice-height", 0);
++        size_t stride = (size_t)(strideValue < width ? width : strideValue), rows = (size_t)(sliceHeight < height ? height : sliceHeight);
++        size_t chroma = stride * rows, chromaStride = (stride + 1) / 2;
++        layout->planes[0] = (Plane){ .offset = 0, .step = 1, .stride = stride };
++        if (layout->colorFormat == COLOR_FORMAT_I420) {
++            layout->planes[1] = (Plane){ .offset = chroma, .step = 1, .stride = chromaStride };
++            layout->planes[2] = (Plane){ .offset = chroma + chromaStride * ((rows + 1) / 2), .step = 1, .stride = chromaStride };
++        } else {
++            layout->planes[1] = (Plane){ .offset = chroma, .step = 2, .stride = stride };
++            layout->planes[2] = (Plane){ .offset = chroma + 1, .step = 2, .stride = stride };
++        }
++    }
++    LOGI("Output format: %s", AMediaFormat_toString(format));
++    AMediaFormat_delete(format);
++}
++
++static inline uint8_t clampByte(int32_t value) {
++    return (uint8_t)(value < 0 ? 0 : value > 255 ? 255 : value);
++}
++
++// YUV 4:2:0 to RGBA, in 16.16 fixed point
++static bool convertFrame(McDecoder* d, const FrameLayout* layout, const uint8_t* buffer, size_t size) {
++    const Plane* luma = &layout->planes[0];
++    const Plane* chromaU = &layout->planes[1];
++    const Plane* chromaV = &layout->planes[2];
++
++    // The last row may be cut off after its last pixel
++    size_t lastColumn = (size_t)(layout->cropLeft + d->width - 1), lastRow = (size_t)(layout->cropTop + d->height - 1);
++    for (int32_t i = 0; i < 3; i++) {
++        const Plane* plane = &layout->planes[i];
++        size_t column = i == 0 ? lastColumn : lastColumn / 2, row = i == 0 ? lastRow : lastRow / 2;
++        if (plane->offset + row * plane->stride + column * plane->step >= size) return false;
++    }
++
++    int32_t lumaOffset = layout->fullRange ? 0 : 16;
++    int32_t scaleY = layout->fullRange ? 65536 : 76309;
++    int32_t rv = layout->bt709 ? 117489 : 104597, gu = layout->bt709 ? 13975 : 25675, gv = layout->bt709 ? 34925 : 53279, bu = layout->bt709 ? 138438 : 132201;
++    if (layout->fullRange) {
++        rv = layout->bt709 ? 103206 : 91881; gu = layout->bt709 ? 12276 : 22554; gv = layout->bt709 ? 30679 : 46802; bu = layout->bt709 ? 121609 : 116130;
++    }
++    uint8_t* out = d->pixels;
++    for (int32_t y = 0; y < d->height; y++) {
++        size_t row = (size_t)(layout->cropTop + y);
++        const uint8_t* lumaRow = buffer + luma->offset + row * luma->stride;
++        const uint8_t* uRow = buffer + chromaU->offset + (row / 2) * chromaU->stride;
++        const uint8_t* vRow = buffer + chromaV->offset + (row / 2) * chromaV->stride;
++        for (int32_t x = 0; x < d->width; x++, out += 4) {
++            size_t column = (size_t)(layout->cropLeft + x);
++            int32_t light = (lumaRow[column * luma->step] - lumaOffset) * scaleY + 32768;
++            int32_t u = uRow[(column / 2) * chromaU->step] - 128, v = vRow[(column / 2) * chromaV->step] - 128;
++            out[0] = clampByte((light + rv * v) >> 16);
++            out[1] = clampByte((light - gu * u - gv * v) >> 16);
++            out[2] = clampByte((light + bu * u) >> 16);
++            out[3] = 255;
++        }
++    }
++    return true;
++}
++
++// ===[ Playback ]===
++
++static double pendingSeconds(const McDecoder* d) {
++    return (double)(d->pendingInfo.presentationTimeUs - d->firstPtsUs) / 1000000.0;
++}
++
++static void releasePending(McDecoder* d) {
++    if (d->pendingIndex >= 0) AMediaCodec_releaseOutputBuffer(d->codec, (size_t)d->pendingIndex, false);
++    d->pendingIndex = -1;
++}
++
++// Makes the next decoded frame the pending one. False if there is none (yet)
++static bool fetchFrame(McDecoder* d, int64_t timeoutUs) {
++    if (d->pendingIndex >= 0) return true;
++    while (!d->outputEnded) {
++        feedCodec(d->codec, d->extractor, &d->inputEnded);
++        ssize_t index = AMediaCodec_dequeueOutputBuffer(d->codec, &d->pendingInfo, timeoutUs);
++        if (index >= 0) {
++            if (d->pendingInfo.flags & AMEDIACODEC_BUFFER_FLAG_END_OF_STREAM) d->outputEnded = true;
++            if (d->pendingInfo.size <= 0) {
++                AMediaCodec_releaseOutputBuffer(d->codec, (size_t)index, false);
++                continue;
++            }
++            d->pendingIndex = index;
++            d->pendingLayout = d->layout;
++            if (d->firstPtsUs < 0) d->firstPtsUs = d->pendingInfo.presentationTimeUs;
++            return true;
++        }
++        if (index == AMEDIACODEC_INFO_OUTPUT_FORMAT_CHANGED) {
++            readOutputFormat(d);
++        } else if (index != AMEDIACODEC_INFO_OUTPUT_BUFFERS_CHANGED) {
++            if (index != AMEDIACODEC_INFO_TRY_AGAIN_LATER) {
++                LOGE("Decoder failed: %zd", index);
++                d->outputEnded = true;
++            }
++            return false;
++        }
++    }
++    return false;
++}
++
++static bool presentPending(McDecoder* d) {
++    size_t capacity = 0;
++    uint8_t* buffer = AMediaCodec_getOutputBuffer(d->codec, (size_t)d->pendingIndex, &capacity);
++    bool ok = buffer != nullptr && convertFrame(d, &d->pendingLayout, buffer + d->pendingInfo.offset, (size_t)d->pendingInfo.size);
++    if (!ok) LOGE("Unexpected frame: %d bytes, color format %d", d->pendingInfo.size, d->pendingLayout.colorFormat);
++    d->presentedSeconds = pendingSeconds(d);
++    if (ok) d->hasFrame = true;
++    releasePending(d);
++    return ok;
++}
++
++static void advanceClock(McDecoder* d) {
++    uint64_t now = nowNanos();
++    double step = d->lastNanos == 0 ? 0 : (double)(now - d->lastNanos) / 1000000000.0;
++    d->lastNanos = now;
++    // The sound leads. Without it (or once it's over) the clock goes on from where it was
++    if (d->masterSeconds >= 0) d->clockSeconds = d->masterSeconds;
++    else d->clockSeconds += step > MAX_CLOCK_STEP_SECONDS ? MAX_CLOCK_STEP_SECONDS : step;
++}
++
++static bool rewindToStart(McDecoder* d) {
++    releasePending(d);
++    if (AMediaCodec_flush(d->codec) != AMEDIA_OK) return false;
++    if (AMediaExtractor_seekTo(d->extractor, 0, AMEDIAEXTRACTOR_SEEK_CLOSEST_SYNC) != AMEDIA_OK) return false;
++    d->inputEnded = d->outputEnded = false;
++    d->clockSeconds = d->presentedSeconds = 0;
++    d->masterSeconds = -1;
++    d->lastNanos = nowNanos();
++    return true;
++}
++
++static int32_t mcUpdate(VideoDecoder* decoder) {
++    McDecoder* d = (McDecoder*)decoder->impl;
++    if (d->codec == nullptr || d->finished) return VIDEO_FRAME_NONE;
++    if (d->paused && d->hasFrame) return VIDEO_FRAME_HELD;
++
++    if (!d->hasFrame) {
++        // Starting up takes the decoder a moment, the clock only starts with the first frame
++        uint64_t deadline = nowNanos() + FIRST_FRAME_TIMEOUT_NANOS;
++        while (!fetchFrame(d, 10000) && !d->outputEnded && nowNanos() < deadline) {}
++        if (d->pendingIndex < 0 || !presentPending(d)) {
++            LOGE("No usable picture");
++            d->finished = true;
++            return VIDEO_FRAME_NONE;
++        }
++        d->lastNanos = nowNanos();
++        return VIDEO_FRAME_READY;
++    }
++
++    advanceClock(d);
++    bool due = false;
++    while (fetchFrame(d, 0) && pendingSeconds(d) <= d->clockSeconds) {
++        // Too late for this one if the next is due as well. Its buffer has to stay ours until that is known, so
++        // it's simply shown when the decoder has nothing newer ready
++        AMediaCodecBufferInfo info = d->pendingInfo;
++        FrameLayout layout = d->pendingLayout;
++        ssize_t index = d->pendingIndex;
++        d->pendingIndex = -1;
++        bool nextDue = fetchFrame(d, 0) && pendingSeconds(d) <= d->clockSeconds;
++        if (nextDue) {
++            AMediaCodec_releaseOutputBuffer(d->codec, (size_t)index, false);
++            continue;
++        }
++        AMediaCodecBufferInfo nextInfo = d->pendingInfo;
++        FrameLayout nextLayout = d->pendingLayout;
++        ssize_t nextIndex = d->pendingIndex;
++        d->pendingInfo = info;
++        d->pendingLayout = layout;
++        d->pendingIndex = index;
++        due = presentPending(d);
++        d->pendingInfo = nextInfo;
++        d->pendingLayout = nextLayout;
++        d->pendingIndex = nextIndex;
++        break;
++    }
++    if (due) return VIDEO_FRAME_READY;
++
++    if (d->outputEnded && d->pendingIndex < 0 && d->clockSeconds >= d->durationSeconds) {
++        if (!d->loop || !rewindToStart(d)) {
++            d->finished = true;
++            return VIDEO_FRAME_NONE;
++        }
++        return VIDEO_FRAME_LOOPED;
++    }
++    return VIDEO_FRAME_HELD;
++}
++
++static void mcDraw(VideoDecoder* decoder, Runner* runner, int32_t surfaceId) {
++    McDecoder* d = (McDecoder*)decoder->impl;
++    if (!d->hasFrame || runner->renderer == nullptr || runner->renderer->vtable->surfaceUploadPixels == nullptr) return;
++    runner->renderer->vtable->surfaceUploadPixels(runner->renderer, surfaceId, d->width, d->height, d->pixels);
++}
++
++static void stopSoundJob(McDecoder* d);
++
++static void mcClose(VideoDecoder* decoder) {
++    McDecoder* d = (McDecoder*)decoder->impl;
++    stopSoundJob(d);
++    if (d->codec != nullptr) {
++        releasePending(d);
++        AMediaCodec_stop(d->codec);
++        AMediaCodec_delete(d->codec);
++    }
++    if (d->extractor != nullptr) AMediaExtractor_delete(d->extractor);
++    if (d->fd >= 0) close(d->fd);
++    free(d->pixels);
++    memset(d, 0, sizeof(*d));
++    d->fd = -1;
++    d->pendingIndex = -1;
++    d->firstPtsUs = -1;
++    d->masterSeconds = -1;
++}
++
++static bool mcOpen(VideoDecoder* decoder, const char* url) {
++    mcClose(decoder);
++    McDecoder* d = (McDecoder*)decoder->impl;
++    d->extractor = openExtractor(url, &d->fd);
++    if (d->extractor == nullptr) return false;
++    const char* mime = nullptr;
++    AMediaFormat* format = selectTrack(d->extractor, "video/", &mime);
++    if (format != nullptr) {
++        int64_t durationUs = 0;
++        AMediaFormat_getInt64(format, AMEDIAFORMAT_KEY_DURATION, &durationUs);
++        d->durationSeconds = (double)durationUs / 1000000.0;
++        d->width = formatInt(format, AMEDIAFORMAT_KEY_WIDTH, 0);
++        d->height = formatInt(format, AMEDIAFORMAT_KEY_HEIGHT, 0);
++        if (d->width > 0 && d->height > 0) d->codec = createVideoCodec(mime, format);
++        AMediaFormat_delete(format);
++    }
++    if (d->codec == nullptr) {
++        LOGE("No decoder for %s", url);
++        mcClose(decoder);
++        return false;
++    }
++    readOutputFormat(d);
++    d->pixels = (uint8_t*)safeMalloc((size_t)d->width * (size_t)d->height * 4);
++    return true;
++}
++
++static bool mcInit(void) { return true; }
++static void mcQuit(MAYBE_UNUSED VideoDecoder* decoder) {}
++static bool mcIsRunning(VideoDecoder* decoder) { McDecoder* d = (McDecoder*)decoder->impl; return d->codec != nullptr && !d->finished; }
++static bool mcIsPaused(VideoDecoder* decoder) { return ((McDecoder*)decoder->impl)->paused; }
++static void mcPause(VideoDecoder* decoder) { ((McDecoder*)decoder->impl)->paused = true; }
++static void mcResume(VideoDecoder* decoder) {
++    McDecoder* d = (McDecoder*)decoder->impl;
++    d->paused = false;
++    d->lastNanos = nowNanos();
++}
++static void mcSetLoop(VideoDecoder* decoder, bool loop) { ((McDecoder*)decoder->impl)->loop = loop; }
++static void mcSetMasterClock(VideoDecoder* decoder, double positionSeconds) { ((McDecoder*)decoder->impl)->masterSeconds = positionSeconds; }
++static double mcDuration(VideoDecoder* decoder) { return ((McDecoder*)decoder->impl)->durationSeconds; }
++static double mcPosition(VideoDecoder* decoder) { return ((McDecoder*)decoder->impl)->presentedSeconds; }
++static int32_t mcWidth(VideoDecoder* decoder) { return ((McDecoder*)decoder->impl)->width; }
++static int32_t mcHeight(VideoDecoder* decoder) { return ((McDecoder*)decoder->impl)->height; }
++
++// ===[ Sound ]===
++
++static bool writeFully(int fd, const void* data, size_t size, off_t offset) {
++    const uint8_t* bytes = data;
++    while (size > 0) {
++        ssize_t written = pwrite(fd, bytes, size, offset);
++        if (written <= 0) return false;
++        bytes += written;
++        offset += written;
++        size -= (size_t)written;
++    }
++    return true;
++}
++
++#define WAV_HEADER_SIZE 44
++
++// Makes a WAV of the full length that is silent for now
++static bool prepareWav(int fd, uint32_t dataSize, int32_t channels, int32_t sampleRate) {
++    uint32_t rate = (uint32_t)sampleRate, blockAlign = (uint32_t)channels * 2;
++    uint32_t header[WAV_HEADER_SIZE / 4] = {
++        0, 36 + dataSize, 0, 0, 16, 1u | (uint32_t)channels << 16, rate, rate * blockAlign, blockAlign | 16u << 16, 0, dataSize
++    };
++    memcpy(&header[0], "RIFF", 4);
++    memcpy(&header[2], "WAVEfmt ", 8);
++    memcpy(&header[9], "data", 4);
++    return ftruncate(fd, (off_t)WAV_HEADER_SIZE + dataSize) == 0 && writeFully(fd, header, sizeof(header), 0);
++}
++
++static void reportSound(SoundJob* job, bool failed) {
++    pthread_mutex_lock(&job->mutex);
++    if (failed) job->failed = true;
++    else job->ready = true;
++    pthread_cond_signal(&job->changed);
++    pthread_mutex_unlock(&job->mutex);
++}
++
++// The audio system plays files, so the track gets decoded into a WAV. That takes seconds, but is much faster than playback:
++// the sound can start as soon as the beginning is there
++static void* decodeSound(void* argument) {
++    SoundJob* job = argument;
++    uint32_t dataSize = 0, written = 0, lead = 0; // dataSize is 0 until the WAV is prepared
++    bool inputEnded = false, ready = false, ok = false;
++    uint64_t start = nowNanos(), lastProgress = start;
++    while (!atomic_load(&job->cancelled)) {
++        feedCodec(job->codec, job->extractor, &inputEnded);
++        AMediaCodecBufferInfo info;
++        ssize_t index = AMediaCodec_dequeueOutputBuffer(job->codec, &info, 5000);
++        if (index >= 0) {
++            size_t capacity = 0;
++            uint8_t* buffer = AMediaCodec_getOutputBuffer(job->codec, (size_t)index, &capacity);
++            bool stored = true;
++            if (buffer != nullptr && info.size > 0) {
++                if (dataSize == 0) {
++                    uint32_t blockAlign = (uint32_t)job->channels * 2;
++                    dataSize = (uint32_t)(job->durationUs * job->sampleRate / 1000000) * blockAlign;
++                    lead = (uint32_t)job->sampleRate * blockAlign * AUDIO_LEAD_SECONDS;
++                    stored = dataSize > 0 && prepareWav(job->wavFd, dataSize, job->channels, job->sampleRate);
++                }
++                uint32_t size = (uint32_t)info.size;
++                if (size > dataSize - written) size = dataSize - written;
++                stored = stored && writeFully(job->wavFd, buffer + info.offset, size, (off_t)WAV_HEADER_SIZE + written);
++                written += size;
++            }
++            AMediaCodec_releaseOutputBuffer(job->codec, (size_t)index, false);
++            if (!stored) break;
++            if (info.flags & AMEDIACODEC_BUFFER_FLAG_END_OF_STREAM) {
++                ok = written > 0;
++                break;
++            }
++            if (!ready && written > 0 && written >= lead) {
++                ready = true;
++                reportSound(job, false);
++            }
++            lastProgress = nowNanos();
++        } else if (index == AMEDIACODEC_INFO_OUTPUT_FORMAT_CHANGED) {
++            // What the decoder really puts out can differ from what the file says (HE-AAC)
++            AMediaFormat* format = AMediaCodec_getOutputFormat(job->codec);
++            if (format != nullptr) {
++                job->channels = formatInt(format, AMEDIAFORMAT_KEY_CHANNEL_COUNT, job->channels);
++                job->sampleRate = formatInt(format, AMEDIAFORMAT_KEY_SAMPLE_RATE, job->sampleRate);
++                AMediaFormat_delete(format);
++            }
++        } else if (index != AMEDIACODEC_INFO_TRY_AGAIN_LATER && index != AMEDIACODEC_INFO_OUTPUT_BUFFERS_CHANGED) {
++            break;
++        } else if (nowNanos() - lastProgress > AUDIO_STALL_TIMEOUT_NANOS) {
++            break;
++        }
++    }
++    LOGI("Sound %s after %d ms, %u of %u bytes", ok ? "complete" : "stopped", (int)((nowNanos() - start) / 1000000), written, dataSize);
++    reportSound(job, !ok);
++    return nullptr;
++}
++
++static void freeSoundJob(SoundJob* job) {
++    if (job->codec != nullptr) {
++        AMediaCodec_stop(job->codec);
++        AMediaCodec_delete(job->codec);
++    }
++    if (job->extractor != nullptr) AMediaExtractor_delete(job->extractor);
++    if (job->fd >= 0) close(job->fd);
++    if (job->wavFd >= 0) close(job->wavFd);
++    pthread_cond_destroy(&job->changed);
++    pthread_mutex_destroy(&job->mutex);
++    free(job);
++}
++
++static void stopSoundJob(McDecoder* d) {
++    if (d->sound == nullptr) return;
++    atomic_store(&d->sound->cancelled, true);
++    pthread_join(d->sound->thread, nullptr);
++    freeSoundJob(d->sound);
++    d->sound = nullptr;
++}
++
++static bool mcExtractAudio(VideoDecoder* decoder, Runner* runner, const char* url) {
++    McDecoder* d = (McDecoder*)decoder->impl;
++    stopSoundJob(d);
++    if (runner == nullptr || runner->fileSystem == nullptr) return false;
++    uint64_t start = nowNanos();
++    SoundJob* job = safeCalloc(1, sizeof(SoundJob));
++    job->fd = job->wavFd = -1;
++    pthread_mutex_init(&job->mutex, nullptr);
++    pthread_cond_init(&job->changed, nullptr);
++    job->extractor = openExtractor(url, &job->fd);
++    const char* mime = nullptr;
++    AMediaFormat* format = job->extractor != nullptr ? selectTrack(job->extractor, "audio/", &mime) : nullptr;
++    if (format != nullptr) {
++        job->channels = formatInt(format, AMEDIAFORMAT_KEY_CHANNEL_COUNT, 2);
++        job->sampleRate = formatInt(format, AMEDIAFORMAT_KEY_SAMPLE_RATE, 48000);
++        if (!AMediaFormat_getInt64(format, AMEDIAFORMAT_KEY_DURATION, &job->durationUs)) job->durationUs = (int64_t)(d->durationSeconds * 1000000.0);
++        job->codec = startCodec(AMediaCodec_createDecoderByType(mime), format);
++        AMediaFormat_delete(format);
++    }
++    FileSystem* fs = runner->fileSystem;
++    char* wavPath = job->codec != nullptr ? fs->vtable->resolvePath(fs, "butterscotch_video_extract.wav") : nullptr; // Expected by videoAudioStart
++    if (wavPath != nullptr) job->wavFd = open(wavPath, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
++    if (job->wavFd < 0 || pthread_create(&job->thread, nullptr, decodeSound, job) != 0) {
++        if (job->wavFd >= 0) remove(wavPath);
++        free(wavPath);
++        freeSoundJob(job);
++        return false;
++    }
++    d->sound = job;
++    pthread_mutex_lock(&job->mutex);
++    while (!job->ready && !job->failed) pthread_cond_wait(&job->changed, &job->mutex);
++    bool ok = job->ready;
++    pthread_mutex_unlock(&job->mutex);
++    LOGI("Sound %s in %d ms", ok ? "ready" : "failed", (int)((nowNanos() - start) / 1000000));
++    if (!ok) {
++        stopSoundJob(d);
++        remove(wavPath);
++    }
++    free(wavPath);
++    return ok;
++}
++
++static VideoDecoderVtable mcVtable = {
++    .init = mcInit,
++    .quit = mcQuit,
++    .open = mcOpen,
++    .close = mcClose,
++    .extractAudio = mcExtractAudio,
++    .isRunning = mcIsRunning,
++    .isPaused = mcIsPaused,
++    .pause = mcPause,
++    .resume = mcResume,
++    .setLoop = mcSetLoop,
++    .setMasterClock = mcSetMasterClock,
++    .update = mcUpdate,
++    .draw = mcDraw,
++    .duration = mcDuration,
++    .position = mcPosition,
++    .width = mcWidth,
++    .height = mcHeight,
++};
++
++VideoDecoder* VideoDecoder_createBackend(void) {
++    VideoDecoder* decoder = (VideoDecoder*)safeCalloc(1, sizeof(VideoDecoder));
++    McDecoder* impl = (McDecoder*)safeCalloc(1, sizeof(McDecoder));
++    impl->fd = -1;
++    impl->pendingIndex = -1;
++    impl->firstPtsUs = -1;
++    impl->masterSeconds = -1;
++    decoder->vtable = &mcVtable;
++    decoder->impl = impl;
++    return decoder;
++}

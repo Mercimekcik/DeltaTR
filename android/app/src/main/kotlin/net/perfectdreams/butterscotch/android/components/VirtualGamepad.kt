@@ -304,8 +304,6 @@ fun MenuOverlay(
     selectedLandscapeLayoutId: UUID,
     onSelectPortraitLayout: (UUID) -> Unit,
     onSelectLandscapeLayout: (UUID) -> Unit,
-    widescreenHackEnabled: Boolean,
-    onToggleWidescreenHack: (Boolean) -> Unit,
     postProcessing: GameEntry.PostProcessingSettings,
     onChangePostProcessing: (GameEntry.PostProcessingSettings) -> Unit,
     logsDir: File,
@@ -334,8 +332,6 @@ fun MenuOverlay(
             selectedLandscapeLayoutId = selectedLandscapeLayoutId,
             onSelectPortraitLayout = onSelectPortraitLayout,
             onSelectLandscapeLayout = onSelectLandscapeLayout,
-            widescreenHackEnabled = widescreenHackEnabled,
-            onToggleWidescreenHack = onToggleWidescreenHack,
             postProcessing = postProcessing,
             onChangePostProcessing = onChangePostProcessing,
             logsDir = logsDir,
@@ -369,8 +365,6 @@ private fun BoxScope.MenuSidebar(
     selectedLandscapeLayoutId: UUID,
     onSelectPortraitLayout: (UUID) -> Unit,
     onSelectLandscapeLayout: (UUID) -> Unit,
-    widescreenHackEnabled: Boolean,
-    onToggleWidescreenHack: (Boolean) -> Unit,
     postProcessing: GameEntry.PostProcessingSettings,
     onChangePostProcessing: (GameEntry.PostProcessingSettings) -> Unit,
     logsDir: File,
@@ -594,8 +588,6 @@ private fun BoxScope.MenuSidebar(
         selectedLandscapeLayoutId = selectedLandscapeLayoutId,
         onSelectPortraitLayout = onSelectPortraitLayout,
         onSelectLandscapeLayout = onSelectLandscapeLayout,
-        widescreenHackEnabled = widescreenHackEnabled,
-        onToggleWidescreenHack = onToggleWidescreenHack,
         postProcessing = postProcessing,
         onChangePostProcessing = onChangePostProcessing
     )
@@ -631,8 +623,6 @@ private fun SettingsOverlay(
     selectedLandscapeLayoutId: UUID,
     onSelectPortraitLayout: (UUID) -> Unit,
     onSelectLandscapeLayout: (UUID) -> Unit,
-    widescreenHackEnabled: Boolean,
-    onToggleWidescreenHack: (Boolean) -> Unit,
     postProcessing: GameEntry.PostProcessingSettings,
     onChangePostProcessing: (GameEntry.PostProcessingSettings) -> Unit
 ) {
@@ -695,13 +685,6 @@ private fun SettingsOverlay(
                     selectedId = selectedLandscapeLayoutId,
                     options = landscapeLayouts,
                     onSelect = onSelectLandscapeLayout,
-                )
-
-                InputToggle(
-                    "Geniş Ekran Hack'i",
-                    "Görsel hatalara yol açabilir",
-                    widescreenHackEnabled,
-                    onToggleWidescreenHack
                 )
 
                 Spacer(Modifier.height(16.dp))

@@ -113,7 +113,7 @@ fun ThemeScreen(onBack: () -> Unit) {
                     context.contentResolver.openInputStream(uri)?.use { it.readBytes().toString(Charsets.UTF_8) } ?: error("Dosya açılamadı")
                 }
                 val file = themeJson.decodeFromString(ThemeFile.serializer(), text)
-                require(file.format == THEME_FILE_FORMAT && file.colors.isValid()) { "Bu bir Çorba Kasesi tema dosyası değil" }
+                require(file.format == THEME_FILE_FORMAT && file.colors.isValid()) { "Bu bir DeltaTR tema dosyası değil" }
                 file.colors
             }
             result.onSuccess { colors -> settingsStore.update { copy(customTheme = colors, themeId = AppThemes.CUSTOM_ID) } }
@@ -189,7 +189,7 @@ fun ThemeScreen(onBack: () -> Unit) {
 
                     Spacer(Modifier.height(16.dp))
                     Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                        OutlinedButton(onClick = { exportLauncher.launch("corbakasesi-tema.json") }, modifier = Modifier.weight(1f)) {
+                        OutlinedButton(onClick = { exportLauncher.launch("deltatr-tema.json") }, modifier = Modifier.weight(1f)) {
                             Icon(Icons.Filled.FileUpload, contentDescription = null, modifier = Modifier.size(18.dp))
                             Spacer(Modifier.width(6.dp))
                             Text("Dışa Aktar")

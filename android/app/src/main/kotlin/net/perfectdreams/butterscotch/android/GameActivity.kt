@@ -79,8 +79,7 @@ class GameActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
-        // The process may be recreated straight into this activity, so the APK asset reader must be set up here too
-        EmbeddedGames.init(this.applicationContext)
+        GameManager.runningGames++
         gameLibrary = Libraries.loadGameLibrary(this.applicationContext)
         layoutLibrary = Libraries.loadLayoutLibrary(this.applicationContext)
         settingsStore = Libraries.loadSettingsStore(this.applicationContext)
@@ -114,9 +113,9 @@ class GameActivity : ComponentActivity() {
         }
         val wadFile = gameLibrary.wadPath(entry)
         val savesDir = gameLibrary.savesDir(entry).apply { mkdirs() }
-        // Embedded games live inside the APK, File.exists() can't see them
-        if (EmbeddedGames.find(entry.id) == null && !wadFile.exists()) {
-            Log.e(TAG, "WAD file missing at $wadFile (library entry is stale)")
+        // The process may be recreated straight into this activity, after it was killed while the files were being changed
+        if (!wadFile.exists() || GameManager.files(this).needsRecovery) {
+            Log.e(TAG, "WAD file missing at $wadFile or the game's files are incomplete")
             finish()
             return
         }
@@ -134,9 +133,9 @@ class GameActivity : ComponentActivity() {
             savesDir.absolutePath,
             logsFile,
             entry.runnerOs.nativeValue,
+            ConsoleBorders.activeDir(this),
             entry.enablePhysicalControllers,
             entry.enablePhysicalKeyboard,
-            entry.enableWidescreenHack,
             entry.postProcessing,
             true
         )
@@ -164,7 +163,6 @@ class GameActivity : ComponentActivity() {
                 // The mouse button a viewport press currently emits. Defaults to left; an active Mouse Button element overrides it.
                 val mouseButtonOverride = remember { mutableStateOf(GmlMouseButton.LEFT_BUTTON) }
                 // Hoisted so the in-game Settings switch reflects (and persists) the live runner flag.
-                var widescreenHackEnabled by remember { mutableStateOf(entry.enableWidescreenHack) }
                 // Same pattern for the post-processing shader: drives the live runner field and persists
                 var postProcessing by remember { mutableStateOf(entry.postProcessing) }
                 var editorState by remember { mutableStateOf<GamepadEditorState?>(null) }
@@ -447,12 +445,6 @@ class GameActivity : ComponentActivity() {
                                 gameLibrary.update(entry.id) { e -> e.copy(landscapeLayout = id) }
                                 if (!isPortrait) layoutLibrary.findById(id)?.let { layout = it }
                             },
-                            widescreenHackEnabled = widescreenHackEnabled,
-                            onToggleWidescreenHack = { enabled ->
-                                widescreenHackEnabled = enabled
-                                butterscotchRunner.enableWidescreenHack = enabled
-                                gameLibrary.update(entry.id) { it.copy(enableWidescreenHack = enabled) }
-                            },
                             postProcessing = postProcessing,
                             onChangePostProcessing = { newSettings ->
                                 postProcessing = newSettings
@@ -561,12 +553,13 @@ class GameActivity : ComponentActivity() {
 
     override fun onDestroy() {
         butterscotchRunner?.requestExit()
+        GameManager.runningGames--
         super.onDestroy()
     }
 
     fun crc32(file: File): Long {
         val crc = CRC32()
-        ApkAssets.openStream(this.assets, file).use { input ->
+        file.inputStream().use { input ->
             val buffer = ByteArray(64 * 1024)
             var read = input.read(buffer)
             while (read != -1) {

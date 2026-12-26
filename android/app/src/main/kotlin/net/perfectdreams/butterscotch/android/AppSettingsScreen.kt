@@ -96,6 +96,38 @@ fun AppSettingsScreen(onBack: () -> Unit, onOpenPage: (String) -> Unit) {
                     else -> AppThemes.preset(id)?.name ?: "Koyu"
                 }
                 AboutRow("Tema", themeName, onClick = { onOpenPage("theme") })
+                HorizontalDivider(color = MaterialTheme.colorScheme.outline)
+                // The setting alone isn't enough: a restored backup has it without the pictures
+                val bordersOn = remember(settingsStore.settings.consoleBorders, ConsoleBorders.step) { ConsoleBorders.activeDir(context) != null }
+                SwitchRow(
+                    "Oyun Çerçevesi",
+                    "Konsol sürümündeki gibi sahneye göre değişen çerçeve. Oyun dosyalarını değiştirmez; resimler ilk açışta " +
+                        "GitHub'daki NXRUNE projesinden indirilir (${ConsoleBorders.DOWNLOAD_MB} MB).",
+                    checked = bordersOn,
+                    onChange = { if (it) ConsoleBorders.enable(context) else ConsoleBorders.disable(context) },
+                )
+                if (bordersOn) {
+                    Column(Modifier.padding(start = 16.dp, end = 16.dp, bottom = 16.dp)) {
+                        val sidesOnly = settingsStore.settings.consoleBordersSidesOnly
+                        val options = listOf(true to "Sadece Yanlar", false to "Tam Çerçeve")
+                        SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth()) {
+                            options.forEachIndexed { index, (value, label) ->
+                                SegmentedButton(
+                                    selected = sidesOnly == value,
+                                    onClick = { settingsStore.update { copy(consoleBordersSidesOnly = value) } },
+                                    shape = SegmentedButtonDefaults.itemShape(index, options.size),
+                                ) { Text(label) }
+                            }
+                        }
+                        Spacer(Modifier.height(8.dp))
+                        Text(
+                            if (sidesOnly) "Üstte ve altta boşluk kalmaz, oyun daha büyük görünür. Telefonlar için uygun."
+                            else "Çerçeve oyunun dört yanında görünür. Tabletler için uygun.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
             }
 
             Spacer(Modifier.height(24.dp))
@@ -110,7 +142,7 @@ fun AppSettingsScreen(onBack: () -> Unit, onOpenPage: (String) -> Unit) {
                     )
                     Spacer(Modifier.height(12.dp))
                     val style = settingsStore.settings.gamepadStyle
-                    val options = listOf(GamepadStyle.NORMAL to "Normal", GamepadStyle.PIXEL_ART to "Piksel Art")
+                    val options = listOf(GamepadStyle.PIXEL_ART to "Piksel Art", GamepadStyle.NORMAL to "Normal")
                     SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth()) {
                         options.forEachIndexed { index, (value, label) ->
                             SegmentedButton(
@@ -143,6 +175,13 @@ fun AppSettingsScreen(onBack: () -> Unit, onOpenPage: (String) -> Unit) {
                         steps = 17,
                     )
                 }
+                HorizontalDivider(color = MaterialTheme.colorScheme.outline)
+                SwitchRow(
+                    "Titreşim",
+                    "Ekrandaki tuşlara basınca telefon kısaca titrer.",
+                    checked = settingsStore.settings.enableHapticFeedback,
+                    onChange = { settingsStore.update { copy(enableHapticFeedback = it) } },
+                )
             }
 
             Spacer(Modifier.height(12.dp))
@@ -155,27 +194,25 @@ fun AppSettingsScreen(onBack: () -> Unit, onOpenPage: (String) -> Unit) {
             }
 
             Spacer(Modifier.height(24.dp))
+            SectionTitle("Türkçe Yama")
+            Card(Modifier.fillMaxWidth()) {
+                SwitchRow(
+                    "Otomatik Kur",
+                    "Yeni yama çıktığında Wi-Fi'dayken kendiliğinden indirip kurar.",
+                    checked = settingsStore.settings.autoInstallPatch,
+                    onChange = { settingsStore.update { copy(autoInstallPatch = it) } },
+                )
+            }
+
+            Spacer(Modifier.height(24.dp))
             SectionTitle("Geliştirici")
             Card(Modifier.fillMaxWidth()) {
-                val enabled = settingsStore.settings.developerMode
-                Row(
-                    Modifier
-                        .fillMaxWidth()
-                        .clickable { settingsStore.update { copy(developerMode = !enabled) } }
-                        .padding(16.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Column(Modifier.weight(1f)) {
-                        Text("Geliştirici Modu", style = MaterialTheme.typography.bodyLarge)
-                        Text(
-                            "Oyun içi menüde hileleri, logları ve GML Profiler'ı gösterir.",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                    }
-                    Spacer(Modifier.width(16.dp))
-                    Switch(checked = enabled, onCheckedChange = { settingsStore.update { copy(developerMode = it) } })
-                }
+                SwitchRow(
+                    "Geliştirici Modu",
+                    "Oyun içi menüde hileleri, logları ve GML Profiler'ı gösterir.",
+                    checked = settingsStore.settings.developerMode,
+                    onChange = { settingsStore.update { copy(developerMode = it) } },
+                )
             }
 
             Spacer(Modifier.height(24.dp))
@@ -187,6 +224,12 @@ fun AppSettingsScreen(onBack: () -> Unit, onOpenPage: (String) -> Unit) {
                     "Oyun motoru",
                     "Butterscotch, açık kaynak bir GameMaker runtime'ı",
                     onClick = { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(BUTTERSCOTCH_URL))) },
+                )
+                HorizontalDivider(color = MaterialTheme.colorScheme.outline)
+                AboutRow(
+                    "Deltarune kayıt düzenleyicisi",
+                    "Tenna Editor tabanlı (zlib lisansı), değiştirilmiş sürüm",
+                    onClick = { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://github.com/tennaproject/tenna-editor"))) },
                 )
                 HorizontalDivider(color = MaterialTheme.colorScheme.outline)
                 AboutRow(
@@ -209,6 +252,21 @@ private fun SectionTitle(text: String) {
         color = MaterialTheme.colorScheme.onSurfaceVariant,
         modifier = Modifier.padding(bottom = 8.dp),
     )
+}
+
+@Composable
+private fun SwitchRow(title: String, description: String, checked: Boolean, onChange: (Boolean) -> Unit) {
+    Row(
+        Modifier.fillMaxWidth().clickable { onChange(!checked) }.padding(16.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Column(Modifier.weight(1f)) {
+            Text(title, style = MaterialTheme.typography.bodyLarge)
+            Text(description, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+        Spacer(Modifier.width(16.dp))
+        Switch(checked = checked, onCheckedChange = onChange)
+    }
 }
 
 @Composable

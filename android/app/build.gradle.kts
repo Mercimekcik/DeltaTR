@@ -39,7 +39,7 @@ android {
     }
 
     defaultConfig {
-        applicationId = "dev.mercimekcik.corbakasesi"
+        applicationId = "dev.mercimekcik.deltatr"
         minSdk = 24
         targetSdk = 36
         versionCode = (findProperty("butterscotch.versionCode") as String?)?.toInt() ?: buildDate.format(DateTimeFormatter.ofPattern("yyyyMMdd")).toInt()
@@ -54,8 +54,8 @@ android {
                     "-DENABLE_MODERN_GL=ON",
                     "-DENABLE_LEGACY_GL=OFF",
                     "-DAUDIO_BACKEND=miniaudio",
-                    // Adds our APK asset reader (src/main/cpp) to the runtime, see inject.cmake
-                    "-DCMAKE_PROJECT_butterscotch_INCLUDE=${file("src/main/cpp/inject.cmake").absolutePath}"
+                    // Android's own decoders. The default (FFmpeg) would pick up the desktop's libraries through pkg-config
+                    "-DVIDEO_BACKEND=mediacodec"
                 )
                 if (ccachePath != null) {
                     arguments += listOf("-DCMAKE_C_COMPILER_LAUNCHER=${ccachePath.absolutePath}", "-DCMAKE_CXX_COMPILER_LAUNCHER=${ccachePath.absolutePath}")
@@ -99,17 +99,16 @@ android {
         debug {
 
             ndk {
-                abiFilters += listOf("arm64-v8a")
+                // x86_64 is for Waydroid and the emulator
+                abiFilters += listOf("arm64-v8a", "x86_64")
             }
         }
     }
     compileOptions {
+        // java.nio.file for commons-compress below Android 8
+        isCoreLibraryDesugaringEnabled = true
         sourceCompatibility = JavaVersion.VERSION_11
         targetCompatibility = JavaVersion.VERSION_11
-    }
-    androidResources {
-        // The bundled game is read straight from the APK (see apk_assets.c); uncompressed entries make seeking cheap
-        noCompress += listOf("win", "dat", "ogg")
     }
     buildFeatures {
         compose = true
@@ -144,6 +143,10 @@ dependencies {
     implementation(libs.kotlinx.serialization.json)
     implementation(libs.androidx.lifecycle.runtime.ktx)
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-core:1.11.0")
+    coreLibraryDesugaring("com.android.tools:desugar_jdk_libs_nio:2.1.5")
+    // 7z archives of patches, and with xz also the LZMA sections of .xdelta files
+    implementation("org.apache.commons:commons-compress:1.28.0")
+    implementation("org.tukaani:xz:1.10")
     testImplementation(libs.junit)
     androidTestImplementation(platform(libs.androidx.compose.bom))
     androidTestImplementation(libs.androidx.compose.ui.test.junit4)

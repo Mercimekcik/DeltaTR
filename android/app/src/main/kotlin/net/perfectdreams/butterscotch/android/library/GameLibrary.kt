@@ -7,7 +7,6 @@ import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.snapshots.SnapshotStateList
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
-import net.perfectdreams.butterscotch.android.EmbeddedGames
 import net.perfectdreams.butterscotch.android.layouts.LayoutLibrary
 import java.io.File
 import java.util.UUID
@@ -21,10 +20,12 @@ import java.util.UUID
  * filesDir/butterscotch/
  *   library.json
  *   games/<id>/
- *     bundle/        <- contains the WAD file (data.win / game.unx / …) and any sibling assets
  *     saves/
  *       <slotId>/    <- one folder per save slot, UUID-named so renames/deletes don't
  *                       shuffle indices
+ *
+ * noBackupFilesDir/games/<id>/   <- the game's own files, see GameFiles. Far too big for Android's backup, which
+ *                                   would then skip the saves too.
  * ```
  *
  * Not thread-safe — call from the UI thread. The library is tiny (one row per game) so we just
@@ -36,13 +37,14 @@ import java.util.UUID
  */
 class GameLibrary private constructor(
     private val rootDir: File,
+    private val bundlesDir: File,
     private val indexFile: File,
     initial: List<GameEntry>
 ) {
     /** Live, Compose-observable list of entries in import order. */
     val entries: SnapshotStateList<GameEntry> = mutableStateListOf<GameEntry>().apply { addAll(initial) }
 
-    fun bundleDir(entry: GameEntry): File = EmbeddedGames.find(entry.id)?.bundleDir ?: File(gameDir(entry.id), "bundle")
+    fun bundleDir(entry: GameEntry): File = File(bundlesDir, "${entry.id}/bundle")
 
     /** Directory of the entry's currently active slot. Invariant: every entry has exactly one active slot. */
     fun savesDir(entry: GameEntry): File {
@@ -74,26 +76,12 @@ class GameLibrary private constructor(
     fun findById(id: UUID): GameEntry? = entries.firstOrNull { it.id == id }
 
     /**
-     * Allocate a fresh per-game directory for the importer to stage files into. The directory is
-     * created on disk but no library entry exists yet — call [commit] once staging succeeds, or
-     * [discardStaging] to delete it if the user cancels.
-     */
-    fun beginStaging(): StagedGame {
-        val id = UUID.randomUUID()
-        val dir = gameDir(id).apply { mkdirs() }
-        File(dir, "bundle").mkdirs()
-        File(dir, "saves").mkdirs()
-        File(dir, "logs").mkdirs()
-        return StagedGame(id, File(dir, "bundle"), File(dir, "saves"))
-    }
-
-    /**
-     * Add a staged import to the library and persist. If [icon] is non-null, it is encoded as PNG
+     * Add an imported game to the library and persist. If [icon] is non-null, it is encoded as PNG
      * into the per-game assets dir as `icon.png`; pass null to commit without an icon (the
      * library list will fall back to the app icon at display time).
      */
     fun commit(
-        staged: StagedGame,
+        id: UUID,
         title: String,
         gameType: GameEntry.GameType,
         icon: Bitmap? = null,
@@ -102,13 +90,12 @@ class GameLibrary private constructor(
         runnerOs: GameEntry.RunnerOs = GameEntry.RunnerOs.WINDOWS,
         enablePhysicalControllers: Boolean = true,
         enablePhysicalKeyboard: Boolean = true,
-        enableWidescreenHack: Boolean = false,
         postProcessing: GameEntry.PostProcessingSettings = GameEntry.PostProcessingSettings()
     ) {
         val initialSlotId = UUID.randomUUID()
-        File(gameDir(staged.id), "saves/$initialSlotId").mkdirs()
+        File(gameDir(id), "saves/$initialSlotId").mkdirs()
         val entry = GameEntry(
-            id = staged.id,
+            id = id,
             title = title,
             gameType = gameType,
             importedAtMillis = System.currentTimeMillis(),
@@ -125,7 +112,6 @@ class GameLibrary private constructor(
             runnerOs = runnerOs,
             enablePhysicalControllers = enablePhysicalControllers,
             enablePhysicalKeyboard = enablePhysicalKeyboard,
-            enableWidescreenHack = enableWidescreenHack,
             postProcessing = postProcessing,
         )
         entries.add(entry)
@@ -134,17 +120,12 @@ class GameLibrary private constructor(
 
         if (icon != null) {
             runCatching {
-                val out = iconFile(staged.id).apply { parentFile?.mkdirs() }
+                val out = iconFile(id).apply { parentFile?.mkdirs() }
                 out.outputStream().use { icon.compress(Bitmap.CompressFormat.PNG, 100, it) }
-            }.onFailure { Log.w(TAG, "Failed to write icon for ${staged.id}", it) }
+            }.onFailure { Log.w(TAG, "Failed to write icon for ${id}", it) }
         }
 
         save()
-    }
-
-    /** Recursively delete a staged directory the user chose not to keep. */
-    fun discardStaging(staged: StagedGame) {
-        gameDir(staged.id).deleteRecursively()
     }
 
     fun update(id: UUID, block: (GameEntry) -> (GameEntry)) {
@@ -301,8 +282,6 @@ class GameLibrary private constructor(
         entries.sortWith(compareByDescending<GameEntry> { it.favorited }.thenBy { it.title })
     }
 
-    data class StagedGame(val id: UUID, val bundleDir: File, val savesDir: File)
-
     companion object {
         private const val TAG = "GameLibrary"
         private const val ROOT_DIR_NAME = "butterscotch"
@@ -324,7 +303,7 @@ class GameLibrary private constructor(
             File(rootDir, "games").mkdirs()
             val indexFile = File(rootDir, INDEX_FILE_NAME)
             val initial = if (indexFile.exists()) parse(indexFile) else emptyList()
-            return GameLibrary(rootDir, indexFile, initial).apply {
+            return GameLibrary(rootDir, File(context.noBackupFilesDir, "games"), indexFile, initial).apply {
                 this.syncOrder()
             }
         }

@@ -163,7 +163,12 @@ object ButterscotchNative {
     external fun getRoomCount(): Int
     external fun getRoomName(roomIndex: Int): String
     external fun gotoRoom(roomIndex: Int)
-    external fun setWidescreenHackAspectRatio(aspectRatio: Float)
+    /** Folder with the border pictures ([ConsoleBorders]), null for no borders. Used from the next [startRunner] on. */
+    external fun setConsoleBorders(imageDir: String?)
+    /** True while the running game draws console borders. It then expects a window of exactly [currentGameSize], so scale the result instead. */
+    external fun hasConsoleBorder(): Boolean
+    /** Screen size reported by display_get_width/height (the runtime orders it landscape) */
+    external fun setDisplaySize(width: Int, height: Int)
     external fun setNormalizedCursorPosition(x: Float, y: Float)
     external fun setMouseButtonState(button: Int, down: Boolean)
 

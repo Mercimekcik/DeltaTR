@@ -1,8 +1,8 @@
 diff --git a/src/gl/gl_renderer.c b/src/gl/gl_renderer.c
-index b19aece..1e73429 100644
+index 7d559d6..f2280eb 100644
 --- a/src/gl/gl_renderer.c
 +++ b/src/gl/gl_renderer.c
-@@ -3247,7 +3247,9 @@ Renderer* GLRenderer_create(void) {
+@@ -3516,7 +3516,9 @@ Renderer* GLRenderer_create(void) {
      GLModernRenderer* modernGl = (GLModernRenderer *)safeCalloc(1, sizeof(GLModernRenderer));
      GLRenderer* gl = &modernGl->base;
      gl->glMode = GL_MODE_MODERN;

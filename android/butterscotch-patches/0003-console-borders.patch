@@ -1,0 +1,424 @@
+diff --git a/src/console_border.c b/src/console_border.c
+new file mode 100644
+index 0000000..e2f639e
+--- /dev/null
++++ b/src/console_border.c
+@@ -0,0 +1,316 @@
++#include "console_border.h"
++
++#include <stdio.h>
++#include <string.h>
++
++#include "binary_utils.h"
++#include "log.h"
++#include "op.h"
++#include "opword.h"
++#include "runner.h"
++#include "utils.h"
++
++// ===[ Pictures ]===
++
++typedef struct {
++    const char* sprite;
++    const char* image; // nullptr: same as the sprite
++    uint16_t x, y, w, h; // in the picture
++    uint16_t targetX, targetY; // in the sprite
++} BorderSprite;
++
++// Border pictures are 1920x1080 at 2,2 of a 2048x2048 texture page, some pages have more sprites below that
++#define FULL_BORDER(name) {name, nullptr, 2, 2, 1920, 1080, 0, 0}
++
++static const BorderSprite CHAPTER_1[] = {
++    FULL_BORDER("bg_border_line_1080"), FULL_BORDER("border_dark"), FULL_BORDER("border_light"),
++    {nullptr, nullptr, 0, 0, 0, 0, 0, 0}
++};
++static const BorderSprite CHAPTER_2[] = {
++    FULL_BORDER("border_line_1080"), FULL_BORDER("border_lw_town"), FULL_BORDER("border_dw_castletown"),
++    FULL_BORDER("border_dw_cyber"), FULL_BORDER("border_dw_mansion"), FULL_BORDER("border_dw_city"),
++    {nullptr, nullptr, 0, 0, 0, 0, 0, 0}
++};
++static const BorderSprite CHAPTER_3[] = {
++    FULL_BORDER("border_dw_tv_meta"), FULL_BORDER("border_dw_tv_black"), FULL_BORDER("border_dw_green_room"),
++    FULL_BORDER("border_dw_word"), FULL_BORDER("border_dw_teevie"), FULL_BORDER("border_dw_red_smiles"),
++    FULL_BORDER("border_dw_blue_light"), FULL_BORDER("border_dw_green_sloppy_z"), FULL_BORDER("border_dw_blue_stars"),
++    FULL_BORDER("border_lw_town_night"), FULL_BORDER("border_dw_tv_blue"), FULL_BORDER("border_line_1080"),
++    FULL_BORDER("border_lw_town"), FULL_BORDER("border_dw_castletown"), FULL_BORDER("border_dw_blue"),
++    FULL_BORDER("border_dw_green_sloppy"),
++    {nullptr, nullptr, 0, 0, 0, 0, 0, 0}
++};
++static const BorderSprite CHAPTER_4[] = {
++    FULL_BORDER("border_dw_titan_base"), FULL_BORDER("border_lw_town_night"), FULL_BORDER("border_line_1080"),
++    FULL_BORDER("border_lw_town"), FULL_BORDER("border_dw_castletown"), FULL_BORDER("border_dw_church_a"),
++    FULL_BORDER("border_dw_church_b"), FULL_BORDER("border_dw_church_c"),
++    {"border_dw_titan_eyes_red", "border_dw_castletown", 2, 1086, 1920, 941, 0, 70},
++    {"border_dw_titan_eyes", "border_dw_church_a", 2, 1086, 1920, 881, 0, 100},
++    {nullptr, nullptr, 0, 0, 0, 0, 0, 0}
++};
++static const BorderSprite CHAPTER_5[] = {
++    FULL_BORDER("border_lw_town_morning"), FULL_BORDER("border_dw_castle_left"), FULL_BORDER("border_dw_castle_cafe"),
++    FULL_BORDER("border_dw_garden"), FULL_BORDER("border_dw_castle_right"), FULL_BORDER("border_lw_town_sunset"),
++    FULL_BORDER("border_dw_pink_alt"), FULL_BORDER("border_line_1080"), FULL_BORDER("border_lw_town"),
++    FULL_BORDER("border_dw_castletown"), FULL_BORDER("border_dw_castle_top"), FULL_BORDER("border_dw_pink"),
++    FULL_BORDER("border_dw_castle_right_gold"), FULL_BORDER("border_lw_town_night"),
++    {"border_dw_garden_cliff", nullptr, 2, 2, 1920, 1350, 0, 0},
++    {"border_dw_garden_cliff_bottom", nullptr, 2, 2, 1920, 1350, 0, 0},
++    {"border_dw_garden_cliff_bottom_frame", nullptr, 2, 2, 1337, 1017, 292, 32},
++    {"border_dw_garden_cliff_frame", "border_dw_garden_cliff_bottom_frame", 2, 1023, 1337, 1017, 292, 32},
++    {"border_dw_garden_cliff_lattice", "border_dw_castle_cafe", 2, 1086, 1864, 852, 28, 199},
++    {"border_dw_garden_cliff_lattice_bottom", "border_dw_garden_cliff", 1946, 2, 1, 1, 0, 0},
++    {nullptr, nullptr, 0, 0, 0, 0, 0, 0}
++};
++
++static const BorderSprite* const CHAPTERS[] = {CHAPTER_1, CHAPTER_2, CHAPTER_3, CHAPTER_4, CHAPTER_5};
++
++static Sprite* findSprite(DataWin* dw, const char* name) {
++    forEach(Sprite, sprite, dw->sprt.sprites, dw->sprt.count) {
++        if (sprite->present && sprite->name != nullptr && strcmp(sprite->name, name) == 0) return sprite;
++    }
++    return nullptr;
++}
++
++// The PC version has a tiny empty picture there. A mod that brings its own borders keeps them.
++static bool isPlaceholder(DataWin* dw, Sprite* sprite) {
++    if (sprite->textureCount == 0 || sprite->tpagIndices == nullptr) return false;
++    int32_t index = sprite->tpagIndices[0];
++    if (0 > index || (uint32_t) index >= dw->tpag.count) return true;
++    TexturePageItem* item = &dw->tpag.items[index];
++    return 64 > item->sourceWidth && 64 > item->sourceHeight;
++}
++
++static char* imagePath(const char* imageDir, int32_t chapter, const BorderSprite* border) {
++    const char* image = border->image != nullptr ? border->image : border->sprite;
++    size_t size = strlen(imageDir) + strlen(image) + 32;
++    char* path = (char*) safeMalloc(size);
++    snprintf(path, size, "%s/chapter%d/%s.png", imageDir, chapter, image);
++    return path;
++}
++
++static bool fileExists(const char* path) {
++    FILE* file = fopen(path, "rb");
++    if (file == nullptr) return false;
++    fclose(file);
++    return true;
++}
++
++static int32_t addTexture(DataWin* dw, uint32_t firstAdded, char* path) {
++    for (uint32_t i = firstAdded; dw->txtr.count > i; i++) {
++        if (strcmp(dw->txtr.textures[i].externalPath, path) == 0) {
++            free(path);
++            return (int32_t) i;
++        }
++    }
++    dw->txtr.textures = (Texture*) safeRealloc(dw->txtr.textures, (dw->txtr.count + 1) * sizeof(Texture));
++    Texture* texture = &dw->txtr.textures[dw->txtr.count];
++    memset(texture, 0, sizeof(Texture));
++    texture->present = true;
++    texture->externalPath = path;
++    return (int32_t) dw->txtr.count++;
++}
++
++static void addPictures(DataWin* dw, const BorderSprite* borders, const char* imageDir, int32_t chapter) {
++    uint32_t firstAdded = dw->txtr.count;
++    for (const BorderSprite* border = borders; border->sprite != nullptr; border++) {
++        Sprite* sprite = findSprite(dw, border->sprite);
++        if (sprite == nullptr || !isPlaceholder(dw, sprite)) continue;
++
++        int32_t page = addTexture(dw, firstAdded, imagePath(imageDir, chapter, border));
++        dw->tpag.items = (TexturePageItem*) safeRealloc(dw->tpag.items, (dw->tpag.count + 1) * sizeof(TexturePageItem));
++        TexturePageItem* item = &dw->tpag.items[dw->tpag.count];
++        memset(item, 0, sizeof(TexturePageItem));
++        item->present = true;
++        item->sourceX = border->x;
++        item->sourceY = border->y;
++        item->sourceWidth = item->targetWidth = border->w;
++        item->sourceHeight = item->targetHeight = border->h;
++        item->targetX = border->targetX;
++        item->targetY = border->targetY;
++        item->boundingWidth = (uint16_t) sprite->width;
++        item->boundingHeight = (uint16_t) sprite->height;
++        item->texturePageId = (int16_t) page;
++        sprite->tpagIndices[0] = (int32_t) dw->tpag.count++;
++    }
++}
++
++// ===[ Code ]===
++
++typedef struct {
++    uint8_t* at; // the instruction, its operand follows
++    uint8_t opcode;
++    uint8_t type;
++    const char* variable; // variable that is pushed or popped, else nullptr
++} Instruction;
++
++static bool nextInstruction(DataWin* dw, uint8_t** cursor, uint8_t* end, Instruction* out) {
++    if (*cursor + 4 > end) return false;
++    OpWord word = {BinaryUtils_readUint32(*cursor)};
++    out->at = *cursor;
++    out->opcode = OpWord_opcode(word);
++    out->type = OpWord_type1(word);
++    out->variable = nullptr;
++    bool isPush = out->opcode == OP_PUSH || out->opcode == OP_PUSH_GLOBAL || out->opcode == OP_PUSH_BUILTIN;
++    *cursor += 4 + OpWord_operandSize(word);
++    if (*cursor > end) return false;
++    if ((isPush || out->opcode == OP_POP) && out->type == GML_TYPE_VARIABLE) {
++        uint32_t index = BinaryUtils_readUint32(out->at + 4) & 0x07FFFFFF;
++        if (dw->vari.variableCount > index) out->variable = dw->vari.variables[index].name;
++    }
++    return true;
++}
++
++static bool isVariable(const Instruction* instruction, const char* name) {
++    return instruction->variable != nullptr && strcmp(instruction->variable, name) == 0;
++}
++
++static bool findCode(DataWin* dw, const char* name, uint8_t** outStart, uint8_t** outEnd) {
++    repeat(dw->code.count, i) {
++        CodeEntry* code = &dw->code.entries[i];
++        if (!code->present || code->name == nullptr || strcmp(code->name, name) != 0) continue;
++        *outStart = dw->bytecodeBuffer + (code->bytecodeAbsoluteOffset - dw->bytecodeBufferBase);
++        *outEnd = *outStart + code->length;
++        return true;
++    }
++    return false;
++}
++
++// Same size as reading the variable (8 bytes), so nothing else has to move
++static void replaceWithInt(uint8_t* at, int32_t value) {
++    BinaryUtils_writeUint32(at, ((uint32_t) OP_PUSH << 24) | ((uint32_t) GML_TYPE_INT32 << 16));
++    BinaryUtils_writeUint32(at + 4, (uint32_t) value);
++}
++
++#define MAX_READS 16
++#define ALL_READS (-1000)
++
++// Replaces what the code gets when it reads the variable.
++// read: which one, in the order of the code, negative counts from the end, or ALL_READS
++// ifWrites: only the reads that are followed by a write to this variable before the next read (nullptr: don't care)
++static int32_t replaceReads(DataWin* dw, const char* codeName, const char* variable, int32_t value, int32_t read, const char* ifWrites) {
++    uint8_t *cursor, *end;
++    if (!findCode(dw, codeName, &cursor, &end)) return 0;
++
++    uint8_t* reads[MAX_READS];
++    bool wanted[MAX_READS];
++    int32_t count = 0;
++    Instruction instruction;
++    while (nextInstruction(dw, &cursor, end, &instruction)) {
++        if (instruction.opcode == OP_POP) {
++            if (count > 0 && ifWrites != nullptr && isVariable(&instruction, ifWrites)) wanted[count - 1] = true;
++        } else if (isVariable(&instruction, variable)) {
++            if (count == MAX_READS) break;
++            reads[count] = instruction.at;
++            wanted[count++] = ifWrites == nullptr;
++        }
++    }
++
++    int32_t replaced = 0;
++    repeat(count, i) {
++        if (!wanted[i] || (read != ALL_READS && i != (read >= 0 ? read : count + read))) continue;
++        replaceWithInt(reads[i], value);
++        replaced++;
++    }
++    return replaced;
++}
++
++static int32_t findString(DataWin* dw, const char* text) {
++    repeat(dw->strg.count, i) {
++        if (dw->strg.strings[i] != nullptr && strcmp(dw->strg.strings[i], text) == 0) return (int32_t) i;
++    }
++    return -1;
++}
++
++static bool isCompleted(const char* savesDir, int32_t chapter) {
++    // Slots 3 to 5 are the completed saves
++    for (int32_t slot = 3; 5 >= slot; slot++) {
++        char path[1024];
++        snprintf(path, sizeof(path), "%s/filech%d_%d", savesDir, chapter, slot);
++        if (fileExists(path)) return true;
++    }
++    return false;
++}
++
++// What the game sets on start: consoles set these later, when their save data is loaded
++static void fixInitialValues(DataWin* dw, int32_t chapter, const char* savesDir) {
++    uint8_t *cursor, *end;
++    if (!findCode(dw, "gml_Object_obj_initializer2_Create_0", &cursor, &end)) return;
++    int32_t dynamic = findString(dw, "Dynamic");
++    bool completed = isCompleted(savesDir, chapter);
++    uint8_t* lastNumber = nullptr;
++    Instruction previous = {nullptr, 0, 0, nullptr};
++    Instruction instruction;
++    while (nextInstruction(dw, &cursor, end, &instruction)) {
++        if (instruction.opcode == OP_PUSH_IMMEDIATE) lastNumber = instruction.at;
++        if (instruction.opcode == OP_POP) {
++            // Chapter 2 starts with "", so a new game would have no border until it's loaded once
++            if (isVariable(&instruction, "screen_border_id") && previous.opcode == OP_PUSH && previous.type == GML_TYPE_STRING && dynamic >= 0)
++                BinaryUtils_writeUint32(previous.at + 4, (uint32_t) dynamic);
++            // The title screen of a completed chapter has a border. Only border code can see this value on PC
++            if (completed && isVariable(&instruction, "game_won") && lastNumber != nullptr)
++                BinaryUtils_writeUint32(lastNumber, (BinaryUtils_readUint32(lastNumber) & 0xFFFF0000) | 1);
++            lastNumber = nullptr;
++        }
++        previous = instruction;
++    }
++}
++
++static void enableCode(DataWin* dw, int32_t chapter, const char* savesDir) {
++    static const char* const IS_CONSOLE = "is_console";
++    // Creates the border controller, takes over drawing the picture and leaves the window alone
++    replaceReads(dw, "gml_Object_obj_time_Create_0", IS_CONSOLE, 1, ALL_READS, nullptr);
++    replaceReads(dw, "gml_Object_obj_time_Step_0", IS_CONSOLE, 1, ALL_READS, nullptr);
++    replaceReads(dw, "gml_Object_obj_time_Draw_75", IS_CONSOLE, 1, ALL_READS, nullptr);
++    replaceReads(dw, "gml_Object_obj_time_Draw_77", IS_CONSOLE, 1, ALL_READS, nullptr);
++
++    // Whole number scale of the picture, which leaves the room for the border
++    replaceReads(dw, "gml_Object_obj_time_Draw_76", "os_type", OS_PS4, ALL_READS, nullptr);
++    replaceReads(dw, "gml_Object_obj_time_Draw_77", "os_type", OS_PS4, ALL_READS, nullptr);
++    replaceReads(dw, "gml_Object_obj_border_controller_Draw_76", "os_type", OS_PS4, ALL_READS, nullptr);
++
++    // "Border" instead of "Fullscreen" in the settings of the game. The other reads are the control settings, those stay on keyboard
++    if (replaceReads(dw, "gml_Object_obj_darkcontroller_Step_0", IS_CONSOLE, 1, -1, "screen_border_id") > 0) {
++        replaceReads(dw, "gml_Object_obj_darkcontroller_Step_0", IS_CONSOLE, 1, 0, nullptr);
++        replaceReads(dw, "gml_Object_obj_darkcontroller_Draw_0", IS_CONSOLE, 1, -5, nullptr);
++    }
++    // The choice is loaded with the save file
++    replaceReads(dw, "gml_Object_DEVICE_MENU_Step_0", IS_CONSOLE, 1, ALL_READS, "screen_border_id");
++    // No border on the title screen after "Return to Title", until this resets it
++    replaceReads(dw, "gml_Object_DEVICE_MENU_Create_0", IS_CONSOLE, 1, ALL_READS, "chapter_return");
++    // Show the border of the room right after loading
++    if (chapter >= 3) replaceReads(dw, "gml_GlobalScript_scr_load", IS_CONSOLE, 1, -1, "tempflag");
++
++    fixInitialValues(dw, chapter, savesDir);
++}
++
++// Each chapter has a sprite the others don't have
++static int32_t detectChapter(DataWin* dw) {
++    static const char* const MARKERS[] = {"bg_border_line_1080", "border_dw_cyber", "border_dw_tv_meta", "border_dw_church_a", "border_dw_garden_cliff"};
++    repeat(5, i) {
++        if (findSprite(dw, MARKERS[i]) != nullptr) return (int32_t) i + 1;
++    }
++    return 0;
++}
++
++bool ConsoleBorder_apply(VMContext* vm, const char* imageDir, const char* savesDir) {
++    DataWin* dw = vm->dataWin;
++    int32_t chapter = detectChapter(dw);
++    if (chapter == 0 || 17 > dw->gen8.wadVersion) return false;
++
++    const BorderSprite* borders = CHAPTERS[chapter - 1];
++    for (const BorderSprite* border = borders; border->sprite != nullptr; border++) {
++        Sprite* sprite = findSprite(dw, border->sprite);
++        if (sprite == nullptr || !isPlaceholder(dw, sprite)) continue;
++        char* path = imagePath(imageDir, chapter, border);
++        bool exists = fileExists(path);
++        if (!exists) logWarn("Console border: %s is missing, borders stay off\n", path);
++        free(path);
++        if (!exists) return false;
++    }
++
++    addPictures(dw, borders, imageDir, chapter);
++    enableCode(dw, chapter, savesDir);
++    logInfo("Console border: enabled for chapter %d\n", chapter);
++    return true;
++}
+diff --git a/src/console_border.h b/src/console_border.h
+new file mode 100644
+index 0000000..eeae7aa
+--- /dev/null
++++ b/src/console_border.h
+@@ -0,0 +1,18 @@
++#ifndef _BS_CONSOLE_BORDER_H_
++#define _BS_CONSOLE_BORDER_H_
++
++#include "vm.h"
++
++// Window size the console versions of Deltarune draw their screen borders for
++#define CONSOLE_BORDER_WINDOW_W 1920
++#define CONSOLE_BORDER_WINDOW_H 1080
++
++// The PC version of Deltarune still has the code of the console versions that draws a border around the picture and
++// changes it with the scene, but it's switched off and its border sprites are empty. This switches that code on in the
++// loaded game and takes the pictures from imageDir (<imageDir>/chapter<N>/<name>.png). The files of the game are never changed.
++//
++// Call it after VM_create (which resolves the operands) and before the renderer is initialized (which counts the textures).
++// Returns false, with nothing changed, if this isn't a Deltarune chapter with borders or a picture is missing.
++bool ConsoleBorder_apply(VMContext* vm, const char* imageDir, const char* savesDir);
++
++#endif
+diff --git a/src/gl_common/gl_common.c b/src/gl_common/gl_common.c
+index 0ad4e97..ba39dbe 100644
+--- a/src/gl_common/gl_common.c
++++ b/src/gl_common/gl_common.c
+@@ -211,6 +211,11 @@ void GLCommon_beginGUI(
+         glBindFramebuffer(GL_FRAMEBUFFER, hostFramebuffer);
+         int32_t sx, sy, ex, ey;
+         GLCommon_computeLetterbox(guiW, guiH, portW, portH, &sx, &sy, &ex, &ey);
++        // The port is either the whole window or centered in it (Runner.guiRect*), so it doesn't matter that GL counts from the bottom
++        sx += portX;
++        ex += portX;
++        sy += portY;
++        ey += portY;
+         glViewport(sx, sy, ex - sx, ey - sy);
+         glScissor(sx, sy, ex - sx, ey - sy);
+     } else {
+diff --git a/src/runner.c b/src/runner.c
+index 79f1121..a3e6db4 100644
+--- a/src/runner.c
++++ b/src/runner.c
+@@ -1215,14 +1215,16 @@ void Runner_draw(Runner* runner) {
+ }
+ 
+ // Open a GUI-space draw pass and remember its parameters so surface_reset_target can restore the GUI target + projection when the surface stack pops back to empty mid-pass.
+-static void beginGuiPass(Runner* runner, int32_t guiW, int32_t guiH, int32_t portW, int32_t portH, int32_t targetSurfaceId) {
++static void beginGuiPass(Runner* runner, int32_t guiW, int32_t guiH, int32_t portX, int32_t portY, int32_t portW, int32_t portH, int32_t targetSurfaceId) {
+     runner->inGuiPass = true;
+     runner->guiPassW = guiW;
+     runner->guiPassH = guiH;
++    runner->guiPassPortX = portX;
++    runner->guiPassPortY = portY;
+     runner->guiPassPortW = portW;
+     runner->guiPassPortH = portH;
+     runner->guiPassTarget = targetSurfaceId;
+-    runner->renderer->vtable->beginGUI(runner->renderer, guiW, guiH, 0, 0, portW, portH, targetSurfaceId);
++    runner->renderer->vtable->beginGUI(runner->renderer, guiW, guiH, portX, portY, portW, portH, targetSurfaceId);
+ }
+ 
+ static void endGuiPass(Runner* runner) {
+@@ -1237,7 +1239,10 @@ void Runner_drawGUI(Runner* runner, int32_t windowW, int32_t windowH, int32_t ta
+ 
+     int32_t guiW = runner->guiWidth > 0 ? runner->guiWidth : targetW;
+     int32_t guiH = runner->guiHeight > 0 ? runner->guiHeight : targetH;
+-    beginGuiPass(runner, guiW, guiH, windowW, windowH, RENDER_TARGET_HOST_FRAMEBUFFER);
++    if (runner->guiRectW > 0 && runner->guiRectH > 0)
++        beginGuiPass(runner, guiW, guiH, runner->guiRectX, runner->guiRectY, runner->guiRectW, runner->guiRectH, RENDER_TARGET_HOST_FRAMEBUFFER);
++    else
++        beginGuiPass(runner, guiW, guiH, 0, 0, windowW, windowH, RENDER_TARGET_HOST_FRAMEBUFFER);
+     fireDrawSubtype(runner, drawables, drawableCount, DRAW_GUI_BEGIN);
+     fireDrawSubtype(runner, drawables, drawableCount, DRAW_GUI);
+     fireDrawSubtype(runner, drawables, drawableCount, DRAW_GUI_END);
+@@ -1268,7 +1273,7 @@ void Runner_drawPre(Runner* runner, int32_t windowW, int32_t windowH) {
+     int32_t drawableCount = (int32_t) arrlen(drawables);
+ 
+     // Pre Draw runs before the app-surface blit, so it targets the application surface.
+-    beginGuiPass(runner, windowW, windowH, windowW, windowH, runner->applicationSurfaceId);
++    beginGuiPass(runner, windowW, windowH, 0, 0, windowW, windowH, runner->applicationSurfaceId);
+     fireDrawSubtype(runner, drawables, drawableCount, DRAW_PRE);
+     endGuiPass(runner);
+ }
+@@ -1278,7 +1283,7 @@ void Runner_drawPost(Runner* runner, int32_t windowW, int32_t windowH) {
+     Drawable* drawables = runner->cachedDrawables;
+     int32_t drawableCount = (int32_t) arrlen(drawables);
+ 
+-    beginGuiPass(runner, windowW, windowH, windowW, windowH, RENDER_TARGET_HOST_FRAMEBUFFER);
++    beginGuiPass(runner, windowW, windowH, 0, 0, windowW, windowH, RENDER_TARGET_HOST_FRAMEBUFFER);
+     fireDrawSubtype(runner, drawables, drawableCount, DRAW_POST);
+     endGuiPass(runner);
+ }
+@@ -4934,7 +4939,7 @@ bool Runner_surfaceResetTarget(Runner* runner) {
+     if (newTop == -1 && runner->inGuiPass) {
+         // Inside Pre Draw / Post Draw / Draw GUI the base target is the GUI pass target with the GUI projection, not the room view.
+         // (See GameMaker-HTML5's g_InGUI_Zone)
+-        runner->renderer->vtable->beginGUI(runner->renderer, runner->guiPassW, runner->guiPassH, 0, 0, runner->guiPassPortW, runner->guiPassPortH, runner->guiPassTarget);
++        runner->renderer->vtable->beginGUI(runner->renderer, runner->guiPassW, runner->guiPassH, runner->guiPassPortX, runner->guiPassPortY, runner->guiPassPortW, runner->guiPassPortH, runner->guiPassTarget);
+     }
+     return true;
+ }

@@ -21,6 +21,9 @@ import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.InsertDriveFile
 import androidx.compose.material.icons.filled.FileDownload
 import androidx.compose.material.icons.filled.FileUpload
+import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material.icons.filled.Restore
+import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -51,15 +54,19 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import android.net.Uri
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
 /**
- * Import/export of one bundled game's save files (its active save slot folder) as a .zip.
+ * Import/export of the game's save files (its active save slot folder) as a .zip.
  * Import replaces the current save, so it asks first. [SaveSlotZip] does the actual zip work.
+ * Single save files can be imported too, see [SaveFileImport].
+ * With a [saveEditor], its save files can be opened in [SaveEditorActivity], optionally after a backup.
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -67,6 +74,7 @@ fun SavesScreen(
     title: String,
     saveDir: File,
     accentColor: Color?,
+    saveEditor: SaveEditor?,
     onBack: () -> Unit,
 ) {
     BackHandler(onBack = onBack)
@@ -78,11 +86,39 @@ fun SavesScreen(
     var refresh by remember { mutableIntStateOf(0) }
     var busy by remember { mutableStateOf(false) }
     var pendingImport by remember { mutableStateOf<Uri?>(null) }
+    // A single save file and the name it gets in the save folder
+    var pendingFile by remember { mutableStateOf<Pair<Uri, String>?>(null) }
+    // Save file (relative path) waiting for the "back up first?" answer
+    var pendingEdit by remember { mutableStateOf<String?>(null) }
+    var pendingRestore by remember { mutableStateOf<SaveBackups.Backup?>(null) }
 
     val files = remember(saveDir, refresh) {
         saveDir.walkTopDown().filter { it.isFile }.sortedBy { it.relativeTo(saveDir).invariantSeparatorsPath.lowercase() }.toList()
     }
     val lastModified = files.maxOfOrNull { it.lastModified() }
+    val backups = remember(saveDir, refresh) { if (saveEditor != null) SaveBackups.list(saveDir) else emptyList() }
+
+    val editorLauncher = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+        refresh++
+        if (result.resultCode == android.app.Activity.RESULT_OK) scope.launch { snackbar.showSnackbar("Kayıt düzenlendi") }
+    }
+
+    fun openEditor(saveFile: String, backup: Boolean) {
+        val editor = saveEditor ?: return
+        scope.launch {
+            if (backup) {
+                val ok = runCatching { withContext(Dispatchers.IO) { SaveBackups.create(saveDir, saveFile) } }
+                    .onFailure { Log.e(TAG, "Backup failed", it) }
+                    .isSuccess
+                if (!ok) {
+                    snackbar.showSnackbar("Yedek alınamadı, düzenleme açılmadı")
+                    return@launch
+                }
+                refresh++
+            }
+            editorLauncher.launch(SaveEditorActivity.intent(context, editor, saveDir, saveFile, editor.describe(saveFile) ?: saveFile))
+        }
+    }
 
     val exportLauncher = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/zip")) { uri ->
         if (uri == null) return@rememberLauncherForActivityResult
@@ -100,6 +136,16 @@ fun SavesScreen(
 
     val importLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) pendingImport = uri
+    }
+
+    val fileLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        scope.launch {
+            val name = runCatching { withContext(Dispatchers.IO) { SaveFileImport.displayName(context, uri) } }.getOrDefault("")
+            val saveName = SaveFileImport.saveNameOf(name)
+            if (saveName != null) pendingFile = uri to saveName
+            else snackbar.showSnackbar("Bu bir kayıt dosyası değil. Adı filech5_0 gibi olmalı.")
+        }
     }
 
     Scaffold(
@@ -167,6 +213,17 @@ fun SavesScreen(
                 Text("İçe Aktar (.zip)")
             }
 
+            // Save files have no extension, so no file type to filter by
+            OutlinedButton(
+                onClick = { fileLauncher.launch(arrayOf("*/*")) },
+                enabled = !busy,
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Icon(Icons.AutoMirrored.Filled.InsertDriveFile, contentDescription = null, modifier = Modifier.size(18.dp))
+                Spacer(Modifier.size(8.dp))
+                Text("Tek Dosya İçe Aktar (filech5_0 gibi)")
+            }
+
             if (files.isNotEmpty()) {
                 Spacer(Modifier.height(8.dp))
                 Text(
@@ -177,7 +234,39 @@ fun SavesScreen(
                 Card(Modifier.fillMaxWidth()) {
                     files.forEachIndexed { index, file ->
                         if (index > 0) HorizontalDivider(color = MaterialTheme.colorScheme.outline)
-                        SaveFileRow(file.relativeTo(saveDir).invariantSeparatorsPath, file.length(), file.lastModified())
+                        val path = file.relativeTo(saveDir).invariantSeparatorsPath
+                        SaveFileRow(
+                            name = path,
+                            label = saveEditor?.describe(path),
+                            size = file.length(),
+                            lastModified = file.lastModified(),
+                            onEdit = if (saveEditor?.isEditable(path) == true) ({ pendingEdit = path }) else null,
+                        )
+                    }
+                }
+            }
+
+            if (backups.isNotEmpty()) {
+                Spacer(Modifier.height(8.dp))
+                Text(
+                    "Yedekler",
+                    style = MaterialTheme.typography.titleSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Card(Modifier.fillMaxWidth()) {
+                    backups.forEachIndexed { index, backup ->
+                        if (index > 0) HorizontalDivider(color = MaterialTheme.colorScheme.outline)
+                        BackupRow(
+                            backup,
+                            label = saveEditor?.describe(backup.saveFile) ?: backup.saveFile,
+                            onRestore = { pendingRestore = backup },
+                            onDelete = {
+                                scope.launch {
+                                    withContext(Dispatchers.IO) { SaveBackups.delete(backup) }
+                                    refresh++
+                                }
+                            },
+                        )
                     }
                 }
             }
@@ -214,14 +303,114 @@ fun SavesScreen(
             dismissButton = { TextButton(onClick = { pendingImport = null }) { Text("İptal") } },
         )
     }
+
+    val importFile = pendingFile
+    if (importFile != null) {
+        val (uri, saveName) = importFile
+        val label = saveEditor?.describe(saveName)?.let { "$it ($saveName)" } ?: saveName
+        AlertDialog(
+            onDismissRequest = { pendingFile = null },
+            title = { Text("Kayıt içe aktarılsın mı?") },
+            text = {
+                Text(
+                    if (files.any { it == saveDir.resolve(saveName) }) "$label şu an var, yerine seçtiğin dosya konacak. Şu anki halinin yedeği alınır, diğer dosyalara dokunulmaz."
+                    else "$label olarak eklenecek. Diğer dosyalara dokunulmaz."
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    pendingFile = null
+                    busy = true
+                    scope.launch {
+                        val message = runCatching { SaveFileImport.import(context, uri, saveDir, saveName) }
+                            .fold(
+                                onSuccess = { "$saveName içe aktarıldı" },
+                                onFailure = { Log.e(TAG, "File import failed", it); "İçe aktarılamadı: ${it.message}" },
+                            )
+                        busy = false
+                        refresh++
+                        snackbar.showSnackbar(message)
+                    }
+                }) { Text("İçe Aktar") }
+            },
+            dismissButton = { TextButton(onClick = { pendingFile = null }) { Text("İptal") } },
+        )
+    }
+
+    val editFile = pendingEdit
+    if (editFile != null) {
+        AlertDialog(
+            onDismissRequest = { pendingEdit = null },
+            title = { Text("Düzenlemeden önce yedek alınsın mı?") },
+            text = {
+                Text("Düzenleyici bu kaydın üzerine yazacak. Yedek alırsan bir şey ters giderse yedekler bölümünden geri dönebilirsin.")
+            },
+            confirmButton = {
+                Button(onClick = { pendingEdit = null; openEditor(editFile, backup = true) }) { Text("Yedek al ve düzenle") }
+            },
+            dismissButton = {
+                Row {
+                    TextButton(onClick = { pendingEdit = null }) { Text("İptal") }
+                    TextButton(onClick = { pendingEdit = null; openEditor(editFile, backup = false) }) { Text("Yedeksiz") }
+                }
+            },
+        )
+    }
+
+    val restoreBackup = pendingRestore
+    if (restoreBackup != null) {
+        AlertDialog(
+            onDismissRequest = { pendingRestore = null },
+            title = { Text("Yedek geri yüklensin mi?") },
+            text = {
+                Text("${saveEditor?.describe(restoreBackup.saveFile) ?: restoreBackup.saveFile} kaydı, ${formatDate(restoreBackup.createdAt)} tarihindeki haline dönecek. Şu anki hali silinir.")
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    pendingRestore = null
+                    scope.launch {
+                        val message = runCatching { withContext(Dispatchers.IO) { SaveBackups.restore(saveDir, restoreBackup) } }
+                            .fold(
+                                onSuccess = { "Yedek geri yüklendi" },
+                                onFailure = { Log.e(TAG, "Restore failed", it); "Geri yüklenemedi: ${it.message}" },
+                            )
+                        refresh++
+                        snackbar.showSnackbar(message)
+                    }
+                }) { Text("Geri Yükle") }
+            },
+            dismissButton = { TextButton(onClick = { pendingRestore = null }) { Text("İptal") } },
+        )
+    }
 }
 
 private const val TAG = "SavesScreen"
 
+private fun formatDate(millis: Long): String = SimpleDateFormat("d MMM yyyy, HH:mm", Locale.forLanguageTag("tr")).format(Date(millis))
+
 @Composable
-private fun SaveFileRow(name: String, size: Long, lastModified: Long) {
+private fun BackupRow(backup: SaveBackups.Backup, label: String, onRestore: () -> Unit, onDelete: () -> Unit) {
     Row(
-        Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp),
+        Modifier.fillMaxWidth().padding(start = 16.dp, end = 4.dp, top = 4.dp, bottom = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Column(Modifier.weight(1f)) {
+            Text(label, style = MaterialTheme.typography.bodyLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Text(formatDate(backup.createdAt), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+        IconButton(onClick = onRestore) {
+            Icon(Icons.Filled.Restore, contentDescription = "Geri yükle")
+        }
+        IconButton(onClick = onDelete) {
+            Icon(Icons.Filled.Delete, contentDescription = "Sil")
+        }
+    }
+}
+
+@Composable
+private fun SaveFileRow(name: String, label: String?, size: Long, lastModified: Long, onEdit: (() -> Unit)?) {
+    Row(
+        Modifier.fillMaxWidth().padding(start = 16.dp, end = if (onEdit != null) 4.dp else 16.dp, top = 12.dp, bottom = 12.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Icon(
@@ -232,15 +421,20 @@ private fun SaveFileRow(name: String, size: Long, lastModified: Long) {
         )
         Spacer(Modifier.width(12.dp))
         Column(Modifier.weight(1f)) {
-            Text(name, style = MaterialTheme.typography.bodyLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Text(label ?: name, style = MaterialTheme.typography.bodyLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
             Text(
-                SimpleDateFormat("d MMM yyyy, HH:mm", Locale.forLanguageTag("tr")).format(Date(lastModified)),
+                if (label != null) "$name · ${formatDate(lastModified)}" else formatDate(lastModified),
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
         }
         Spacer(Modifier.width(12.dp))
         Text(formatSize(size), style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        if (onEdit != null) {
+            IconButton(onClick = onEdit) {
+                Icon(Icons.Filled.Edit, contentDescription = "Düzenle")
+            }
+        }
     }
 }
 

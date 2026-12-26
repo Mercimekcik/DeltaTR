@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Crescent with a delta in place of the star, same as docs/logo.svg. Kept inside the adaptive icon's 66dp safe zone so no launcher mask clips it -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <path
+        android:fillColor="#E8112D"
+        android:pathData="M69.9,34A26.5,26.5 0 1,0 69.9,74A21.5,21.5 0 1,1 69.9,34Z" />
+    <path
+        android:strokeColor="#FFFFFF"
+        android:strokeWidth="5"
+        android:strokeLineJoin="round"
+        android:pathData="M66,43.5L78,64.5H54Z" />
+</vector>
