@@ -93,6 +93,9 @@ object GameManager {
     /** The game can be played while the patch downloads, but not while its files are being changed. */
     val canStart: Boolean get() = ready && installed && (task == null || task == Task.DOWNLOADING)
 
+    /** The patch is about to change the game's files or is doing so. */
+    val patching: Boolean get() = task == Task.WAITING || task == Task.PATCHING
+
     val patchAvailable: Boolean get() = release?.let { it.fileId != patch?.fileId } == true
 
     fun files(context: Context) = GameFiles(File(context.noBackupFilesDir, "games/$GAME_ID"))

@@ -61,6 +61,7 @@ import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -101,6 +102,11 @@ fun StartScreen(launcher: LauncherInfo, hasSaves: Boolean, onStart: () -> Unit, 
         pendingPick = { zipPicker.launch(arrayOf("application/zip", "application/x-zip-compressed", "application/octet-stream")) }
     }
     var filesSheetOpen by remember { mutableStateOf(false) }
+    // Without the patch the game is in English, which looks like a bug to somebody who came for the Turkish one
+    var startWarningOpen by remember { mutableStateOf(false) }
+    val start = {
+        if (GameManager.patching || GameManager.patch == null) startWarningOpen = true else onStart()
+    }
 
     // Copying and downloading take minutes, and Android may stop the app once the screen is off
     val view = LocalView.current
@@ -154,7 +160,7 @@ fun StartScreen(launcher: LauncherInfo, hasSaves: Boolean, onStart: () -> Unit, 
         val play: @Composable () -> Unit = {
             when {
                 !GameManager.ready -> CircularProgressIndicator()
-                GameManager.installed -> MainButton(stringResource(R.string.start_game), Icons.Filled.PlayArrow, enabled = GameManager.canStart, onClick = onStart)
+                GameManager.installed -> MainButton(stringResource(R.string.start_game), Icons.Filled.PlayArrow, enabled = GameManager.canStart || GameManager.patching, onClick = start)
                 busy -> Card(MenuWidth) { Box(Modifier.padding(16.dp)) { TaskProgress() } }
                 else -> {
                     Text(
@@ -219,6 +225,10 @@ fun StartScreen(launcher: LauncherInfo, hasSaves: Boolean, onStart: () -> Unit, 
         CleanGameDialog(onDismiss = { pendingPick = null }, onConfirm = { pendingPick = null; pick() })
     }
 
+    if (startWarningOpen) {
+        StartWarningDialog(onDismiss = { startWarningOpen = false }, onStart = { startWarningOpen = false; onStart() })
+    }
+
     if (filesSheetOpen) {
         GameFilesSheet(
             onDismiss = { filesSheetOpen = false },
@@ -248,6 +258,51 @@ private fun CleanGameDialog(onDismiss: () -> Unit, onConfirm: () -> Unit) {
         },
         confirmButton = { TextButton(onClick = onConfirm) { Text("Oyunum temiz, seç") } },
         dismissButton = { TextButton(onClick = onDismiss) { Text("Vazgeç") } },
+    )
+}
+
+/** Follows the patch while it's open: a finished download turns into the installation, and that closes it. */
+@Composable
+private fun StartWarningDialog(onDismiss: () -> Unit, onStart: () -> Unit) {
+    val downloading = GameManager.task == GameManager.Task.DOWNLOADING
+    val patching = GameManager.patching
+    val done = GameManager.patch != null && !patching
+    LaunchedEffect(done) { if (done) onDismiss() }
+    if (done) return
+
+    val percent = GameManager.progress?.let { " (%${(it * 100).roundToInt()})" }.orEmpty()
+    val canInstall = GameManager.patchAvailable && GameManager.task == null
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        icon = { Icon(Icons.Filled.Translate, contentDescription = null) },
+        title = {
+            Text(
+                when {
+                    patching -> "Türkçe yama kuruluyor"
+                    downloading -> "Türkçe yama daha inmedi"
+                    else -> "Türkçe yama kurulu değil"
+                }
+            )
+        },
+        text = {
+            Text(
+                when {
+                    patching -> "Yama şu an oyuna kuruluyor$percent. Bitmeden oyuna giremezsin, biraz bekle."
+                    downloading -> "Yama hâlâ iniyor$percent. Şimdi girersen oyun İngilizce açılır. Yama inmeye devam eder ve sen oyundan çıkınca kurulur."
+                    canInstall -> "Şimdi girersen oyun İngilizce açılır. Türkçe oynamak için önce yamayı kur."
+                    else -> "Şimdi girersen oyun İngilizce açılır. Türkçe oynamak için internete bağlan, yama ana menüden kurulur."
+                },
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+            )
+        },
+        confirmButton = {
+            when {
+                patching -> TextButton(onClick = onDismiss) { Text("Tamam") }
+                canInstall -> TextButton(onClick = { onDismiss(); GameManager.installPatch() }) { Text("İndir ve Kur") }
+                else -> TextButton(onClick = onDismiss) { Text(if (downloading) "Bekle" else "Vazgeç") }
+            }
+        },
+        dismissButton = if (patching) null else ({ TextButton(onClick = onStart, enabled = GameManager.canStart) { Text("Yine de gir") } }),
     )
 }
 
