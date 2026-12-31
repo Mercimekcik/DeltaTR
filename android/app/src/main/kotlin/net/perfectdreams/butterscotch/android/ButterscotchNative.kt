@@ -34,6 +34,12 @@ object ButterscotchNative {
     const val BUTTERSCOTCH_DROID_SHOULD_EXIT = 1
     const val BUTTERSCOTCH_DROID_CONTINUE_NO_SWAP = 2
 
+    /** The game is told that there is no microphone */
+    const val MICROPHONE_UNAVAILABLE = 0
+    /** The game sees a microphone, and [microphoneNeeded] turns true when it wants to record */
+    const val MICROPHONE_ASK = 1
+    const val MICROPHONE_ALLOWED = 2
+
     init {
         System.loadLibrary("butterscotch")
         init()
@@ -169,6 +175,8 @@ object ButterscotchNative {
     external fun hasConsoleBorder(): Boolean
     /** Screen size reported by display_get_width/height (the runtime orders it landscape) */
     external fun setDisplaySize(width: Int, height: Int)
+    /** One of the MICROPHONE_ constants. Safe to call from any thread. */
+    external fun setMicrophoneState(state: Int)
     external fun setNormalizedCursorPosition(x: Float, y: Float)
     external fun setMouseButtonState(button: Int, down: Boolean)
 
@@ -189,5 +197,13 @@ object ButterscotchNative {
     @JvmStatic
     fun onGameSizeChanged(width: Int, height: Int) {
         currentGameSize = IntSize(width, height)
+    }
+
+    /** The game wants to record but the player wasn't asked for the permission yet */
+    var microphoneNeeded: Boolean by mutableStateOf(false)
+
+    @JvmStatic
+    fun onMicrophoneNeeded() {
+        microphoneNeeded = true
     }
 }

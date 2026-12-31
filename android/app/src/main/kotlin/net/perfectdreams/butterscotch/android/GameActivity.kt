@@ -1,5 +1,7 @@
 package net.perfectdreams.butterscotch.android
 
+import android.Manifest
+import android.content.pm.PackageManager
 import android.hardware.input.InputManager
 import android.os.Build
 import android.os.Bundle
@@ -16,12 +18,17 @@ import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import androidx.activity.compose.setContent
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.movableContentOf
@@ -76,6 +83,10 @@ class GameActivity : ComponentActivity() {
     lateinit var haptics: Haptics
     var isVirtualKeysVisible by mutableStateOf<Boolean>(true)
 
+    private val microphonePermission = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        answerMicrophone(granted)
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
@@ -125,6 +136,15 @@ class GameActivity : ComponentActivity() {
         val logsFile = File(logsDir, "latest.log")
         logsFile.delete()
 
+        ButterscotchNative.microphoneNeeded = false
+        ButterscotchNative.setMicrophoneState(
+            when {
+                !packageManager.hasSystemFeature(PackageManager.FEATURE_MICROPHONE) -> ButterscotchNative.MICROPHONE_UNAVAILABLE
+                isMicrophoneAllowed() -> ButterscotchNative.MICROPHONE_ALLOWED
+                else -> ButterscotchNative.MICROPHONE_ASK
+            }
+        )
+
         val butterscotchRunner = ButterscotchDroidRunner(
             this,
             this.assets,
@@ -167,7 +187,7 @@ class GameActivity : ComponentActivity() {
                 var postProcessing by remember { mutableStateOf(entry.postProcessing) }
                 var editorState by remember { mutableStateOf<GamepadEditorState?>(null) }
 
-                val isPaused = editorState != null || menuOpen
+                val isPaused = editorState != null || menuOpen || ButterscotchNative.microphoneNeeded
 
                 LaunchedEffect(isPaused) {
                     if (!isPaused) {
@@ -189,6 +209,13 @@ class GameActivity : ComponentActivity() {
                 LaunchedEffect(requestedExit) {
                     if (hasExited)
                         finish()
+                }
+
+                if (ButterscotchNative.microphoneNeeded) {
+                    MicrophoneDialog(
+                        onAllow = { microphonePermission.launch(Manifest.permission.RECORD_AUDIO) },
+                        onDeny = { answerMicrophone(false) }
+                    )
                 }
 
                 val targetOperatingSystemDisplaySize: IntSize? = entry.runnerOs.displayResolution
@@ -496,6 +523,9 @@ class GameActivity : ComponentActivity() {
         super.onResume()
         val runner = this.butterscotchRunner ?: return
 
+        // Allowed in Android's settings while the game was in the background
+        if (isMicrophoneAllowed()) answerMicrophone(true)
+
         if (runner.enablePhysicalControllers) {
             getSystemService(InputManager::class.java)?.registerInputDeviceListener(runner.gamepadRouter.listener, Handler(Looper.getMainLooper()))
             // Pick up controllers that are already attached (and re-attach any that arrived while paused)
@@ -557,6 +587,14 @@ class GameActivity : ComponentActivity() {
         super.onDestroy()
     }
 
+    private fun isMicrophoneAllowed() = checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+
+    /** Without the microphone the game uses a button instead. The player is asked again the next time the game is started. */
+    private fun answerMicrophone(allowed: Boolean) {
+        ButterscotchNative.setMicrophoneState(if (allowed) ButterscotchNative.MICROPHONE_ALLOWED else ButterscotchNative.MICROPHONE_UNAVAILABLE)
+        ButterscotchNative.microphoneNeeded = false
+    }
+
     fun crc32(file: File): Long {
         val crc = CRC32()
         file.inputStream().use { input ->
@@ -574,4 +612,18 @@ class GameActivity : ComponentActivity() {
         private const val TAG = "GameActivity"
         const val EXTRA_GAME_ID = "net.perfectdreams.butterscotch.android.EXTRA_GAME_ID"
     }
+}
+
+@Composable
+private fun MicrophoneDialog(onAllow: () -> Unit, onDeny: () -> Unit) {
+    AlertDialog(
+        // Only the buttons close it, a stray tap on the game shouldn't turn the microphone off
+        onDismissRequest = {},
+        title = { Text("Mike seni duymak istiyor") },
+        text = {
+            Text("Oyunun bu bölümünde mikrofona ses çıkararak oynuyorsun. Sesin kaydedilmez, hiçbir yere gönderilmez.\n\nİzin vermezsen ses çıkarmak yerine X tuşuna basarsın.")
+        },
+        confirmButton = { TextButton(onClick = onAllow) { Text("İzin ver") } },
+        dismissButton = { TextButton(onClick = onDeny) { Text("İzin verme") } },
+    )
 }

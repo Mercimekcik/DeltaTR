@@ -1,0 +1,438 @@
+diff --git a/src/android/main.c b/src/android/main.c
+index 8f837d8..69903d2 100644
+--- a/src/android/main.c
++++ b/src/android/main.c
+@@ -14,6 +14,7 @@
+ #include "overlay_file_system.h"
+ #include "ma_audio_system.h"
+ #include "noop_audio_system.h"
++#include "microphone.h"
+ #include "gl/gl_renderer.h"
+ #include "stb_ds.h"
+ 
+@@ -59,6 +60,7 @@ static JavaVM* gJvm = nullptr;
+ static jclass gNativeClass = nullptr;
+ static jmethodID gOnTitleChangedMethod = nullptr;
+ static jmethodID gOnGameSizeChangedMethod = nullptr;
++static jmethodID gOnMicrophoneNeededMethod = nullptr;
+ 
+ // Window size the game asked for with window_set_size (0x0 until it does). The host sizes the surface it hands
+ // to stepAndDraw to this aspect ratio, so games that draw the application surface themselves relative to
+@@ -169,7 +171,8 @@ JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM* vm, MAYBE_UNUSED void* reserved) {
+ 
+     gOnTitleChangedMethod = (*env)->GetStaticMethodID(env, gNativeClass, "onTitleChanged", "(Ljava/lang/String;)V");
+     gOnGameSizeChangedMethod = (*env)->GetStaticMethodID(env, gNativeClass, "onGameSizeChanged", "(II)V");
+-    if (gOnTitleChangedMethod == nullptr || gOnGameSizeChangedMethod == nullptr) {
++    gOnMicrophoneNeededMethod = (*env)->GetStaticMethodID(env, gNativeClass, "onMicrophoneNeeded", "()V");
++    if (gOnTitleChangedMethod == nullptr || gOnGameSizeChangedMethod == nullptr || gOnMicrophoneNeededMethod == nullptr) {
+         logError("JNI_OnLoad: GetStaticMethodID failed");
+         return JNI_ERR;
+     }
+@@ -245,6 +248,11 @@ JNIEXPORT void JNICALL JNI_FN(gotoRoom)(MAYBE_UNUSED JNIEnv* env, MAYBE_UNUSED j
+     runner->pendingRoom = roomIndex;
+ }
+ 
++// One of the MICROPHONE_ states, from any thread
++JNIEXPORT void JNICALL JNI_FN(setMicrophoneState)(MAYBE_UNUSED JNIEnv* env, MAYBE_UNUSED jclass cls, jint state) {
++    Microphone_setState(state);
++}
++
+ JNIEXPORT void JNICALL JNI_FN(setDisplaySize)(MAYBE_UNUSED JNIEnv* env, MAYBE_UNUSED jclass cls, jint width, jint height) {
+     // Desktop games expect a landscape monitor
+     gDisplayW = (int32_t) (width > height ? width : height);
+@@ -461,6 +469,10 @@ static bool startRunnerFromPath(const char* dataWinPath, const char* savesPath,
+     runner->getDisplaySize = androidGetDisplaySize;
+     runner->getWindowFullscreen = androidGetWindowFullscreen;
+     runner->setWindowFullscreen = androidSetWindowFullscreen;
++    runner->getMicrophoneCount = Microphone_getCount;
++    runner->startMicrophone = Microphone_start;
++    runner->stopMicrophone = Microphone_stop;
++    runner->readMicrophone = Microphone_read;
+     if (gameArgs != nullptr) {
+         Runner_setGameArgs(runner, gameArgs, (int32_t) arrlen(gameArgs));
+     }
+@@ -497,6 +509,7 @@ static void teardownRunner() {
+     if (runner == nullptr) return;
+     gRunner = nullptr;
+ 
++    Microphone_stop();
+     runner->audioSystem->vtable->destroy(runner->audioSystem);
+     runner->audioSystem = nullptr;
+     runner->renderer->vtable->destroy(runner->renderer);
+@@ -811,6 +824,11 @@ JNIEXPORT jint JNICALL JNI_FN(stepAndDraw)(MAYBE_UNUSED JNIEnv* env, MAYBE_UNUSE
+ 
+     Runner_step(runner);
+ 
++    if (Microphone_takePermissionRequest()) {
++        JNIEnv* env = getEnvNoAttach();
++        if (env != nullptr) (*env)->CallStaticVoidMethod(env, gNativeClass, gOnMicrophoneNeededMethod);
++    }
++
+     // Apply the visual-only free camera. Identity (0,0,1) when the UI hasn't enabled photo mode, so this is a no-op in the common case.
+     runner->freeCamPanX = gFreeCamPanX;
+     runner->freeCamPanY = gFreeCamPanY;
+@@ -923,6 +941,7 @@ JNIEXPORT jint JNICALL JNI_FN(stepAndDraw)(MAYBE_UNUSED JNIEnv* env, MAYBE_UNUSE
+ // Suspend the audio backend without tearing the runner down (the app was backgrounded).
+ // The miniaudio device mixes on its own thread, so just parking the render loop wouldn't silence it; we have to stop the device
+ JNIEXPORT void JNICALL JNI_FN(suspendAudio)(MAYBE_UNUSED JNIEnv* env, MAYBE_UNUSED jclass cls) {
++    Microphone_suspend();
+     if (gRunner == nullptr || gRunner->audioSystem == nullptr)
+         return;
+ 
+diff --git a/src/android/microphone.c b/src/android/microphone.c
+new file mode 100644
+index 0000000..2b463ca
+--- /dev/null
++++ b/src/android/microphone.c
+@@ -0,0 +1,125 @@
++#include "microphone.h"
++
++#include "miniaudio.h"
++
++#include "log.h"
++#include "runner.h"
++
++// 0.3 seconds. Anything the game doesn't pick up in that time is dropped
++#define MICROPHONE_RING_FRAMES (MICROPHONE_SAMPLE_RATE * 3 / 10)
++
++static int32_t gState = MICROPHONE_UNAVAILABLE;
++static bool gRecording = false; // The game wants to record
++static bool gPermissionRequested = false;
++static bool gDeviceOpen = false;
++static bool gDeviceFailed = false;
++static ma_device gDevice;
++static ma_pcm_rb gRing;
++
++static int32_t currentState(void) {
++    return __atomic_load_n(&gState, __ATOMIC_ACQUIRE);
++}
++
++void Microphone_setState(int32_t state) {
++    __atomic_store_n(&gState, state, __ATOMIC_RELEASE);
++}
++
++// Audio thread
++static void onCaptured(MAYBE_UNUSED ma_device* device, MAYBE_UNUSED void* output, const void* input, ma_uint32 frameCount) {
++    const int16_t* samples = (const int16_t*) input;
++    while (frameCount > 0) {
++        ma_uint32 frames = frameCount;
++        void* target = nullptr;
++        if (ma_pcm_rb_acquire_write(&gRing, &frames, &target) != MA_SUCCESS || frames == 0) return;
++        memcpy(target, samples, frames * sizeof(int16_t));
++        ma_pcm_rb_commit_write(&gRing, frames);
++        samples += frames;
++        frameCount -= frames;
++    }
++}
++
++static void closeDevice(void) {
++    if (!gDeviceOpen) return;
++    ma_device_uninit(&gDevice);
++    ma_pcm_rb_uninit(&gRing);
++    gDeviceOpen = false;
++    logInfo("Microphone closed");
++}
++
++static void openDevice(void) {
++    if (ma_pcm_rb_init(ma_format_s16, 1, MICROPHONE_RING_FRAMES, nullptr, nullptr, &gRing) != MA_SUCCESS) {
++        gDeviceFailed = true;
++        return;
++    }
++
++    ma_device_config config = ma_device_config_init(ma_device_type_capture);
++    config.capture.format = ma_format_s16;
++    config.capture.channels = 1;
++    config.sampleRate = MICROPHONE_SAMPLE_RATE;
++    config.dataCallback = onCaptured;
++    // The default is meant for speech recognition and is a lot quieter than what the game expects from a PC microphone
++    config.aaudio.inputPreset = ma_aaudio_input_preset_generic;
++    config.opensl.recordingPreset = ma_opensl_recording_preset_generic;
++
++    ma_result result = ma_device_init(nullptr, &config, &gDevice);
++    if (result == MA_SUCCESS) {
++        result = ma_device_start(&gDevice);
++        if (result != MA_SUCCESS) ma_device_uninit(&gDevice);
++    }
++    if (result != MA_SUCCESS) {
++        logWarn("Could not open the microphone: %s", ma_result_description(result));
++        ma_pcm_rb_uninit(&gRing);
++        gDeviceFailed = true;
++        return;
++    }
++    gDeviceOpen = true;
++    logInfo("Microphone opened");
++}
++
++int32_t Microphone_getCount(void) {
++    return currentState() == MICROPHONE_UNAVAILABLE || gDeviceFailed ? 0 : 1;
++}
++
++bool Microphone_start(void) {
++    if (Microphone_getCount() == 0) return false;
++    if (currentState() == MICROPHONE_ASK) gPermissionRequested = true;
++    gRecording = true;
++    return true;
++}
++
++void Microphone_stop(void) {
++    gRecording = false;
++    gPermissionRequested = false;
++    closeDevice();
++}
++
++void Microphone_suspend(void) {
++    closeDevice();
++    // Another app may have been using it
++    gDeviceFailed = false;
++}
++
++int32_t Microphone_read(int16_t* out, int32_t maxSamples) {
++    if (!gRecording || gDeviceFailed || currentState() != MICROPHONE_ALLOWED) return 0;
++    if (!gDeviceOpen) {
++        openDevice();
++        return 0;
++    }
++
++    int32_t total = 0;
++    while (total < maxSamples) {
++        ma_uint32 frames = (ma_uint32) (maxSamples - total);
++        void* source = nullptr;
++        if (ma_pcm_rb_acquire_read(&gRing, &frames, &source) != MA_SUCCESS || frames == 0) break;
++        memcpy(out + total, source, frames * sizeof(int16_t));
++        ma_pcm_rb_commit_read(&gRing, frames);
++        total += (int32_t) frames;
++    }
++    return total;
++}
++
++bool Microphone_takePermissionRequest(void) {
++    bool requested = gPermissionRequested;
++    gPermissionRequested = false;
++    return requested;
++}
+diff --git a/src/android/microphone.h b/src/android/microphone.h
+new file mode 100644
+index 0000000..725404a
+--- /dev/null
++++ b/src/android/microphone.h
+@@ -0,0 +1,29 @@
++#ifndef _BS_ANDROID_MICROPHONE_H_
++#define _BS_ANDROID_MICROPHONE_H_
++
++#include "common.h"
++#include <stdbool.h>
++#include <stdint.h>
++
++// What the host knows about the microphone (ButterscotchNative.setMicrophoneState)
++#define MICROPHONE_UNAVAILABLE 0 // No microphone, or the player didn't allow it
++#define MICROPHONE_ASK 1 // The player wasn't asked yet, recording starts once they allow it
++#define MICROPHONE_ALLOWED 2
++
++// Safe to call from any thread
++void Microphone_setState(int32_t state);
++
++// The rest belongs to the render thread, these are the runner's microphone hooks
++int32_t Microphone_getCount(void);
++// Returns true when it can record, even if the player has to allow it first
++bool Microphone_start(void);
++void Microphone_stop(void);
++// Copies what was recorded since the last call
++int32_t Microphone_read(int16_t* out, int32_t maxSamples);
++
++// Lets go of the device while the game is paused or in the background. The next read opens it again
++void Microphone_suspend(void);
++// True once after a start that has to wait for the player's permission
++bool Microphone_takePermissionRequest(void);
++
++#endif /* _BS_ANDROID_MICROPHONE_H_ */
+diff --git a/src/runner.c b/src/runner.c
+index a3e6db4..8a9017a 100644
+--- a/src/runner.c
++++ b/src/runner.c
+@@ -2369,6 +2369,7 @@ void Runner_reset(Runner* runner) {
+ 
+     runner->pendingRoom = -1;
+     runner->asyncLoadMapId = -1;
++    runner->microphoneBufferId = -1;
+     runner->eventDataMapId = -1;
+     runner->asyncBufferNextRequestId = 1;
+     runner->xboxAccountPickerPendingId = -1;
+@@ -4855,6 +4856,7 @@ void Runner_step(Runner* runner) {
+     }
+ 
+     Video_executePendingAsyncEvents(runner);
++    Runner_dispatchMicrophoneEvent(runner);
+ 
+     // Dispatch collision events
+     if (!runner->physics) dispatchCollisionEvents(runner);
+diff --git a/src/runner.h b/src/runner.h
+index fc51403..48c6ff5 100644
+--- a/src/runner.h
++++ b/src/runner.h
+@@ -94,6 +94,7 @@
+ #define OTHER_OUTSIDE_VIEW7  47
+ #define OTHER_ASYNC_DIALOG   63
+ #define OTHER_ASYNC_SAVE_LOAD 72
++#define OTHER_ASYNC_AUDIO_RECORDING 73
+ #define OTHER_BROADCAST_MESSAGE 76
+ #define OTHER_ASYNC_SYSTEM   75
+ 
+@@ -373,6 +374,10 @@ typedef struct {
+     bool isValid;        // false after buffer_delete (tombstone)
+ } GmlBuffer;
+ 
++#define MICROPHONE_SAMPLE_RATE 16000
++// Games copy a recording into a buffer of this size (Deltarune: 9600)
++#define MICROPHONE_MAX_CHUNK_BYTES 9600
++
+ // ===[ Async buffer save/load ]===
+ 
+ // A single queued buffer load/save operation, accumulated inside an async group.
+@@ -763,6 +768,13 @@ struct Runner {
+     // Size of the screen for display_get_width/height; false (or unset) falls back to the application surface size
+     bool (*getDisplaySize)(int32_t* outW, int32_t* outH);
+     void (*setWindowSize)(int32_t width, int32_t height);
++    // Microphone of the host for audio_start_recording, 16-bit mono at MICROPHONE_SAMPLE_RATE. Unset: there is none
++    int32_t (*getMicrophoneCount)(void);
++    bool (*startMicrophone)(void);
++    void (*stopMicrophone)(void);
++    int32_t (*readMicrophone)(int16_t* out, int32_t maxSamples);
++    bool microphoneRecording;
++    int32_t microphoneBufferId; // GML buffer handed to the Async - Audio Recording event, -1 until the first one
+     bool (*getWindowPosition)(int32_t* outX, int32_t* outY);
+     void (*setWindowPosition)(int32_t x, int32_t y);
+     bool (*windowHasFocus)(void);
+@@ -1017,6 +1029,8 @@ bool Runner_surfaceSetTarget(Runner* runner, int32_t surfaceID);
+ void Runner_guiSizeChanged(Runner* runner);
+ // Pops the top of the surface stack and bind whatever is below (or the main framebuffer when the stack is empty).
+ // Returns false when there was nothing to pop.
++// Gives the game what the microphone picked up since the last step, while it's recording
++void Runner_dispatchMicrophoneEvent(Runner* runner);
+ bool Runner_surfaceResetTarget(Runner* runner);
+ // Returns the surfaceID at the top of the surface stack, or -1 when no surface is bound (the application surface is active).
+ int32_t Runner_surfaceGetTarget(Runner* runner);
+diff --git a/src/vm_builtins.c b/src/vm_builtins.c
+index 1163612..99966ce 100644
+--- a/src/vm_builtins.c
++++ b/src/vm_builtins.c
+@@ -9673,6 +9673,21 @@ static RValue builtin_keyboard_unset_map(VMContext* ctx, MAYBE_UNUSED RValue* ar
+ }
+ 
+ // Mouse functions
++// Deltarune Chapter 4 can use the right mouse button in place of the microphone, and its microphone menu switches to that when the
++// button already chosen there is picked again. A phone has no right mouse button, so the cancel button (what button2_h checks) does it.
++static bool isCancelHeldAsRightClick(VMContext* ctx) {
++    if (ctx->runner->getMicrophoneCount == nullptr) return false;
++    RValue held = variableScopedGet(ctx, INSTANCE_GLOBAL, "input_held", false, "device_mouse_check_button");
++    bool result = false;
++    if (held.type == RVALUE_ARRAY) {
++        RValue primary = GMLArray_get(held.array, 5);
++        RValue secondary = GMLArray_get(held.array, 8);
++        result = (primary.type != RVALUE_UNDEFINED && RValue_toBool(primary)) || (secondary.type != RVALUE_UNDEFINED && RValue_toBool(secondary));
++    }
++    RValue_free(&held);
++    return result;
++}
++
+ static RValue builtinDeviceMouseCheckButton(VMContext* ctx, RValue* args, int32_t argCount) {
+     REQUIRE_ARGC_AT_LEAST("device_mouse_check_button", 2, RValue_makeBool(false));
+     Runner* runner = (Runner*) ctx->runner;
+@@ -9682,7 +9697,8 @@ static RValue builtinDeviceMouseCheckButton(VMContext* ctx, RValue* args, int32_
+     if (device != 0) return RValue_makeBool(false);
+ 
+     int32_t button = RValue_toInt32(args[1]);
+-    return RValue_makeBool(RunnerMouse_checkButton(runner->mouse, button));
++    if (RunnerMouse_checkButton(runner->mouse, button)) return RValue_makeBool(true);
++    return RValue_makeBool(button == GML_MB_RIGHT && isCancelHeldAsRightClick(ctx));
+ }
+ 
+ static RValue builtinDeviceMouseCheckButtonPressed(VMContext* ctx, RValue* args, int32_t argCount) {
+@@ -23357,6 +23373,77 @@ void Video_executePendingAsyncEvents(Runner* runner) {
+     dispatchVideoAsync(runner, type);
+ }
+ 
++// ===[ Microphone ]===
++
++static RValue builtin_audio_get_recorder_count(VMContext* ctx, MAYBE_UNUSED RValue* args, MAYBE_UNUSED int32_t argCount) {
++    Runner* runner = ctx->runner;
++    return RValue_makeReal(runner->getMicrophoneCount != nullptr ? (GMLReal) runner->getMicrophoneCount() : 0.0);
++}
++
++// Returns a ds_map that belongs to the game
++static RValue builtin_audio_get_recorder_info(VMContext* ctx, RValue* args, int32_t argCount) {
++    REQUIRE_ARGC_AT_LEAST("audio_get_recorder_info", 1, RValue_makeReal(-1));
++    Runner* runner = ctx->runner;
++    int32_t index = RValue_toInt32(args[0]);
++    if (index < 0 || runner->getMicrophoneCount == nullptr || index >= runner->getMicrophoneCount()) return RValue_makeReal(-1);
++
++    int32_t mapId = dsMapCreate(runner);
++    DsMapEntry** mapPtr = dsMapGet(runner, mapId);
++    shput(*mapPtr, safeStrdup("name"), RValue_makeOwnedString(safeStrdup("Mikrofon")));
++    shput(*mapPtr, safeStrdup("index"), RValue_makeReal((GMLReal) index));
++    shput(*mapPtr, safeStrdup("data_format"), RValue_makeReal(GML_BUFTYPE_S16));
++    shput(*mapPtr, safeStrdup("sample_rate"), RValue_makeReal(MICROPHONE_SAMPLE_RATE));
++    shput(*mapPtr, safeStrdup("channels"), RValue_makeReal(0)); // audio_mono
++    return RValue_makeReal((GMLReal) mapId);
++}
++
++static RValue builtin_audio_start_recording(VMContext* ctx, RValue* args, int32_t argCount) {
++    REQUIRE_ARGC_AT_LEAST("audio_start_recording", 1, RValue_makeReal(-1));
++    Runner* runner = ctx->runner;
++    int32_t index = RValue_toInt32(args[0]);
++    if (index < 0 || runner->getMicrophoneCount == nullptr || index >= runner->getMicrophoneCount()) return RValue_makeReal(-1);
++    if (!runner->microphoneRecording) runner->microphoneRecording = runner->startMicrophone();
++    return RValue_makeReal(runner->microphoneRecording ? 0 : -1);
++}
++
++static RValue builtin_audio_stop_recording(VMContext* ctx, RValue* args, int32_t argCount) {
++    REQUIRE_ARGC_AT_LEAST("audio_stop_recording", 1, RValue_makeUndefined());
++    Runner* runner = ctx->runner;
++    if (RValue_toInt32(args[0]) != 0 || !runner->microphoneRecording) return RValue_makeUndefined();
++    runner->microphoneRecording = false;
++    runner->stopMicrophone();
++    return RValue_makeUndefined();
++}
++
++void Runner_dispatchMicrophoneEvent(Runner* runner) {
++    if (!runner->microphoneRecording) return;
++    int16_t samples[MICROPHONE_MAX_CHUNK_BYTES / sizeof(int16_t)];
++    int32_t count = runner->readMicrophone(samples, (int32_t) (sizeof(samples) / sizeof(samples[0])));
++    if (count <= 0) return;
++
++    GmlBuffer* buffer = gmlBufferGet(runner, runner->microphoneBufferId);
++    if (buffer == nullptr) {
++        runner->microphoneBufferId = gmlBufferCreate(runner, MICROPHONE_MAX_CHUNK_BYTES, GML_BUFFER_FIXED, 2);
++        buffer = gmlBufferGet(runner, runner->microphoneBufferId);
++    }
++    int32_t bytes = count * (int32_t) sizeof(int16_t);
++    memcpy(buffer->data, samples, (size_t) bytes);
++    buffer->position = 0;
++
++    int32_t mapId = dsMapCreate(runner);
++    DsMapEntry** mapPtr = dsMapGet(runner, mapId);
++    shput(*mapPtr, safeStrdup("buffer_id"), RValue_makeReal((GMLReal) runner->microphoneBufferId));
++    shput(*mapPtr, safeStrdup("channel_index"), RValue_makeReal(0));
++    shput(*mapPtr, safeStrdup("data_len"), RValue_makeReal((GMLReal) bytes));
++
++    int32_t previousAsyncLoad = runner->asyncLoadMapId;
++    runner->asyncLoadMapId = mapId;
++    Runner_executeEventForAll(runner, EVENT_OTHER, OTHER_ASYNC_AUDIO_RECORDING);
++    runner->asyncLoadMapId = previousAsyncLoad;
++
++    cleanupAsyncMap(runner, mapId);
++}
++
+ static VideoDecoder* videoDecoder = nullptr;
+ static int video_w = 0, video_h = 0;
+ static int videoSurfId = 0;
+@@ -25196,6 +25283,10 @@ void VMBuiltins_registerAll(VMContext* ctx) {
+     VM_registerBuiltin(ctx, "audio_sound_set_track_position", builtin_audio_sound_set_track_position);
+     VM_registerBuiltin(ctx, "audio_create_stream", builtin_audio_create_stream);
+     VM_registerBuiltin(ctx, "audio_destroy_stream", builtin_audio_destroy_stream);
++    VM_registerBuiltin(ctx, "audio_get_recorder_count", builtin_audio_get_recorder_count);
++    VM_registerBuiltin(ctx, "audio_get_recorder_info", builtin_audio_get_recorder_info);
++    VM_registerBuiltin(ctx, "audio_start_recording", builtin_audio_start_recording);
++    VM_registerBuiltin(ctx, "audio_stop_recording", builtin_audio_stop_recording);
+     if (!isGMS2) {
+         VM_registerBuiltin(ctx, "action_sound", builtin_action_sound);
+         VM_registerBuiltin(ctx, "action_end_sound", builtin_audio_stop_sound);
